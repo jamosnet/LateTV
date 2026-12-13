@@ -1,0 +1,10 @@
+# LateTV 运行依赖（与作者打包验证环境一致：Windows 7 32 位 + Python 3.8.1 + Nuitka 1.9.7）
+# Python 版本：3.8.1（32 位打包 Win7 可用；64 位打包同样适用此版本）
+# 注意：certifi 必须锁 2024.8.30——新版 certifi 用 importlib.resources 加载证书，
+#       Nuitka 1.9.7 onefile 打包后定位不到 cacert.pem 会 ImportError
+flask==3.0.3
+psutil==5.9.8
+requests==2.32.3
+PySocks==1.7.1
+m3u8==3.6.0
+certifi==2024.8.30

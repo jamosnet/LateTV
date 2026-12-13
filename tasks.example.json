@@ -1,0 +1,14 @@
+{
+    "示例频道": {
+        "name": "示例频道",
+        "url": "http://example.com/live/stream.m3u8",
+        "channel": 101,
+        "recordWindows": "6:15-7:10, 12:00-12:40",
+        "keepHours": 4.0,
+        "threadCount": 4,
+        "Proxy": "",
+        "TARGETDURATION": 3,
+        "idLianxu": "yes",
+        "comment": "recordWindows 支持跨零点如 23:30-0:40；idLianxu: 序号命名(4759067.ts)选yes，时间戳命名(1796274087.ts)选no"
+    }
+}

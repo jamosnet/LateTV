@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>LateTV — 播放日志</title>
+    <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+    <style>
+        body { font-family: Consolas, monospace; background: #1e1e1e; color: #d4d4d4; margin: 12px; }
+        h4 { color: #9cdcfe; margin: 4px 0 8px; font-weight: 500; }
+        .tip { color: #808080; font-size: 12px; margin-bottom: 8px; }
+        .tabs { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+        .tabs button {
+            font-family: inherit; font-size: 12px; padding: 3px 12px; cursor: pointer;
+            background: #2d2d2d; color: #d4d4d4; border: 1px solid #3c3c3c; border-radius: 3px;
+        }
+        .tabs button.on { background: #094771; color: #fff; border-color: #094771; }
+        pre { font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
+        .disc { color: #f14c4c; }
+    </style>
+</head>
+<body>
+    <h4>LateTV 播放日志 <a href="https://github.com/jamosnet/LateTV" target="_blank" style="font-size:13px;font-weight:normal">GitHub: jamosnet/LateTV</a></h4>
+    <div class="tip">每 2 秒自动刷新，最新在上；仅存内存（最近 800 条，循环覆盖，不落盘）。"断档标签"大于 0 的下发意味着播放器会重置视频解码器——画面卡一下、声音继续，通常就发生在这些位置。</div>
+    <div class="tabs" id="tabs"></div>
+    <pre id="log">加载中...</pre>
+    <script>
+        let allLines = [];      // 全量日志
+        let curTab = 'all';     // 当前 tab：all / ch101 / ch1050 / sys
+
+        function channelOf(line) {
+            const m = line.match(/ch(\d+)/);
+            return m ? 'ch' + m[1] : 'sys';   // 无频道号的归"系统"
+        }
+
+        function renderTabs() {
+            const chans = [...new Set(allLines.map(channelOf))].sort();
+            const items = ['all', ...chans];
+            const names = { all: '全部', sys: '系统' };
+            document.getElementById('tabs').innerHTML = items.map(t =>
+                `<button data-t="${t}" class="${t === curTab ? 'on' : ''}">${names[t] || t} (${t === 'all' ? allLines.length : allLines.filter(l => channelOf(l) === t).length})</button>`
+            ).join('');
+            document.querySelectorAll('#tabs button').forEach(b =>
+                b.onclick = () => { curTab = b.dataset.t; render(); });
+        }
+
+        function render() {
+            const el = document.getElementById('log');
+            const shown = curTab === 'all' ? allLines : allLines.filter(l => channelOf(l) === curTab);
+            el.innerHTML = shown.map(l =>
+                l.includes('DISCONTINUITY') ? '<span class="disc">' + l + '</span>' : l
+            ).join('\n') || '（该频道暂无日志）';
+        }
+
+        async function tick() {
+            try {
+                const r = await fetch('/log/data');
+                const j = await r.json();
+                allLines = j.lines;
+                renderTabs();
+                render();
+            } catch (e) { /* 忽略轮询失败 */ }
+        }
+        setInterval(tick, 2000);
+        tick();
+    </script>
+</body>
+</html>

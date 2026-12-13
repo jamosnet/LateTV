@@ -1,0 +1,1746 @@
+# -*- coding: utf-8 -*-
+"""
+LateTV v5 —— 预录式长缓存直播回看代理
+架构（定稿 design-flow.html v5.5，存档于 参考素材/）：
+  预录调度器(recordWindows 时间窗) → N_m3u8DL-RE(limit=窗口剩余时长，优雅自退)
+  → ramdisk 中转区(每频道一目录) → 搬运线程(2.5s轮询，完整分片双条件)
+  → HDD 每频道扁平目录(分片名=源m3u8 media sequence，零改名) → Flask m3u8/ts
+  索引：sqlite 单表(搬运/清理时写) + 启动扫盘 + 每10分钟对账 + 404即时修正
+  清理：两条规则互不掺和——有人看(120s内有请求)：只删播放头之前、留缓冲，看完即删；
+        无人看：keepHours 折算分片数上限，从头部删最旧（点播中放弃该规则，播放本身就在持续删除）
+  回绕：新分片 id < 当前最小 id → 立即删除该频道全部旧分片并重置播放头(无论是否在播放)
+  播放：从最旧分片开播、每次下发3个、单播放头(记 seq 值)、追上录制边缘画面停住不重录
+"""
+from flask import Flask, render_template, request, redirect, url_for, Response, send_from_directory, flash
+import json
+import os
+import sys
+import threading
+import requests
+import time
+from datetime import datetime, timedelta
+from collections import deque
+from urllib.parse import quote, urljoin
+import re
+from werkzeug.routing import BaseConverter
+import psutil
+import signal
+import subprocess
+import traceback
+import shutil
+import shlex
+import sqlite3
+import bisect
+import socket
+from functools import wraps
+
+from requests.packages.urllib3.exceptions import InsecureRequestWarning
+
+# 禁用不安全请求警告
+requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+
+def get_real_startup_directory():
+    # 真实启动目录：Nuitka onefile 下 __file__ 在解压临时目录，argv[0] 才是 exe 实际位置；
+    # 配置 json、templates、static 都跟随 exe 目录，便于用户直接改配置和界面
+    script_directory = os.path.dirname(os.path.abspath(__file__))
+    argv_directory = os.path.dirname(os.path.abspath(sys.argv[0]))
+    frozen_directory = getattr(sys, '_MEIPASS', None)
+    return frozen_directory or argv_directory or script_directory
+
+
+startup_directory = get_real_startup_directory()
+
+app = Flask(__name__,
+            template_folder=os.path.join(startup_directory, 'templates'),
+            static_folder=os.path.join(startup_directory, 'static'))
+app.secret_key = os.urandom(24)  # flash 提示用（仅会话签名，与业务无关）
+DATA_FILE = 'tasks.json'
+CONFIG_FILE = 'latetv.json'
+DB_FILE = 'segments.db'
+
+# ===== 全局配置（在 __main__ 中从配置文件覆盖）=====
+PROXY_PORT = 8000
+M3U8DL_EXE = 'N_m3u8DL-RE.exe'
+M3U8DL_EXTRA_PARAM = ''
+M3U8DL_PROCESS_TIMEOUT = 650
+DOWNLOAD_FORCE = False            # 旧方案遗留，新方案不使用（保留键位兼容）
+TARGETDURATION_DECSEC = 0         # 预留配置，新方案不使用，保持不动
+RAMDISK_ROOT = 'fhwstemp'         # ramdisk 中转根目录（下载器 tmp-dir），相对路径按程序目录解析
+HDD_ROOT = 'hdd_cache'            # HDD 缓存根目录（每频道一个子目录 ch{频道号}），相对运行目录
+SAVE_DIR = 'fhwszw'               # 下载器 save-dir（成品目录，直播录制中途只写 tmp-dir）
+TRANSFER_INTERVAL = 2.5           # ramdisk→HDD 搬运轮询间隔（秒）
+TRANSFER_WARN_MB = 300            # ramdisk 水位警戒线（MB）
+TRANSFER_CRITICAL_MB = 800        # ramdisk 水位危险线（MB）
+WATCH_INTERVAL = 120              # 多少秒无点播请求 = 不在播放（期间该频道跳过清理）
+PLAY_BUFF_KEEP = 10               # 点播中删除播放头之前分片时，播放头前保留的缓冲片数（v4 同款）
+CLEANUP_INTERVAL = 10             # 清理巡检间隔（秒）
+RECONCILE_INTERVAL = 600          # 索引对账间隔（秒）
+THREAD_COUNT_DEFAULT = 4          # 单频道下载进程线程数默认值
+KEEP_HOURS_DEFAULT = 4            # 单频道 HDD 保留时长默认值（小时）
+FREE_MIN_GB = 50                  # HDD 卷空闲绝对值下限 GB（兜底收缩触发线，低于则删最旧）
+                                  # 用绝对 GB 不用百分比：4T/16T 大盘百分比天然很低（100G 在 16T 上
+                                  # 才 0.6%），百分比线会误伤；绝对量才是"还能装多少"的真实度量
+MAX_RECORD_PROCS = 6              # 全局录制并发上限：同时最多 N 个下载器进程，其余频道本轮不起录
+                                  # 不排队——窗口过了自然放弃，窗口还剩几分钟则起录剩余时长
+TRANSFER_BATCH_HDD_MIN = 100      # HDD 单频道分片达到该数后进入攒批模式（低于该数逐片快转）
+TRANSFER_BATCH_AGE_SEC = 180      # 攒批模式：ramdisk 最老就绪分片超过该秒数才批量转移（默认攒 3 分钟）
+SHRINK_RESERVE = 60               # 兜底收缩时每频道至少保留的最新片数（均匀降级，不清空任何频道）
+KILL_GRACE_SEC = 90               # 窗口结束后进程仍未退出的强制杀宽限（秒）
+STUCK_KILL_SEC = 40               # 卡住检测：N 秒无新文件
+STUCK_KILL_MIN_ELAPSED = 90       # 卡住检测：进程至少运行 N 秒后才判卡
+TS_NUM_PER_REQUEST = 3            # 每次 m3u8 下发分片数
+WRAP_GAP = 100                    # 回绕判定阈值：新 id 比当前最小 id 小超过该值才算疑似重置（防个别乱序误判）
+WRAP_CONFIRM_COUNT = 200          # 回绕确认阈值：隔离区攒满该数量才真删（广告 id 波动≈10分钟产出内攒不满；真回绕会持续增长必超）
+QUICK_FAIL_SEC = 60               # 起录后不足该秒数即退出 = 快速失败（源站故障特征），触发退避
+BACKOFF_BASE_SEC = 15             # 连续快速失败退避基数（秒），按 2^n 指数递增
+BACKOFF_MAX_SEC = 300             # 连续快速失败退避上限（秒）
+
+exit_flag = False  # Ctrl+C 关闭
+PROGRAM_START_TS = time.time()  # 程序启动时刻（界面显示运行时长用）
+
+# HLS 播放请求日志：仅存内存（调试日志，不落盘），最近 800 条循环覆盖
+# 重复事件（停在边缘/缓存空）按频道节流，30s 才记一条
+HLS_LOG = deque(maxlen=800)
+hls_log_lock = threading.Lock()
+_hls_throttle = {}                # key -> 上次记录时刻（节流用）
+
+
+def hls_log_write(msg, key=None, min_interval=0):
+    line = f'{ymd()} {msg}'
+    with hls_log_lock:
+        if key:
+            now = time.time()
+            if now - _hls_throttle.get(key, 0) < min_interval:
+                return
+            _hls_throttle[key] = now
+        HLS_LOG.append(line)
+
+
+# ================= 通用工具 =================
+
+def ymd():
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+
+def timing_decorator(message):
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            start_time = time.time()
+            result = f(*args, **kwargs)
+            execution_time = time.time() - start_time
+            print(f"{message}: {f.__name__} 执行时间: {execution_time:.4f}秒")
+            return result
+        return wrapper
+    return decorator
+
+
+@app.template_filter('url_encode')
+def url_encode(s):
+    return quote(s)
+
+
+@app.template_filter('timestamp_to_datetime')
+def timestamp_to_datetime(timestamp):
+    return datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S') if timestamp and timestamp > 0 and len(str(int(timestamp))) == 10 else timestamp
+
+
+def sleep_intervals(total_sec):
+    """可中断的休眠：分小片睡眠，便于及时响应退出"""
+    end = time.time() + total_sec
+    while time.time() < end:
+        if exit_flag:
+            return
+        time.sleep(min(0.5, max(0.05, end - time.time())))
+
+
+# ================= 任务配置读写 =================
+
+def atomic_write_json(path, data):
+    """原子写 json：先写临时文件并 fsync，再 os.replace 顶替。
+    任何时刻被杀/断电，json 要么是旧的完整版要么是新的完整版，绝不出现半截文件（修复老 exe 版配置损坏根因）。
+    每次成功写之前，把当前好文件备份为 .bak，损坏时可回退。"""
+    tmp, bak = path + '.tmp', path + '.bak'
+    if os.path.exists(path):
+        try:
+            shutil.copyfile(path, bak)
+        except Exception as e:
+            print(f'配置备份失败(忽略): {e}')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _load_json_with_bak(path):
+    """读 json；文件损坏时回退 .bak 并大声报错，而不是让路由炸掉或拿空数据回写"""
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as file:   # sig 兼容带 BOM 的文件（Win7 记事本保存的 json）
+            return json.load(file)
+    except json.JSONDecodeError as e:
+        bak = path + '.bak'
+        print(f'!!! 配置文件 {path} 已损坏({e})，尝试回退 {bak}')
+        if os.path.exists(bak):
+            try:
+                with open(bak, 'r', encoding='utf-8-sig') as file:   # 同上，兼容 BOM
+                    data = json.load(file)
+                print(f'已从 {bak} 恢复')
+                return data
+            except Exception:
+                pass
+        print(f'!!! {bak} 也不可用，返回空配置')
+        return {}
+    except FileNotFoundError:
+        return {}
+
+
+def load_tasks():
+    return _load_json_with_bak(DATA_FILE)
+
+
+def save_tasks(tasks):
+    atomic_write_json(DATA_FILE, tasks)
+
+
+def is_channel_unique(tasks, channel, task_name=None):
+    for key, task in tasks.items():
+        if task['channel'] == channel and (task_name is None or task_name != task['name']):
+            return False
+    return True
+
+
+def load_config(file_path):
+    """latetv.json 读取；损坏时回退 .bak，仍不可用则给空配置（用代码内置默认值起服务）"""
+    return _load_json_with_bak(file_path)
+
+
+# ================= 预录时间窗 =================
+
+def parse_windows(record_windows):
+    """'6:15-7:10, 12:00-12:40' -> [(375,430),(720,760)]（分钟数）；支持跨零点(start>end)"""
+    windows = []
+    if not record_windows:
+        return windows
+    for part in str(record_windows).split(','):
+        part = part.strip()
+        if '-' not in part:
+            continue
+        try:
+            a, b = part.split('-')
+            ah, am = a.strip().split(':')
+            bh, bm = b.strip().split(':')
+            windows.append((int(ah) * 60 + int(am), int(bh) * 60 + int(bm)))
+        except Exception:
+            print(f'窗口配置无法解析: "{part}"', ymd())
+    return windows
+
+
+def window_state(windows):
+    """返回 (是否在窗口内, 距窗口结束剩余秒数)；支持跨零点"""
+    now = datetime.now()
+    cur = now.hour * 60 + now.minute + now.second / 60.0
+    in_win = False
+    remaining = 0.0
+    for s, e in windows:
+        if s <= e:
+            if s <= cur < e:
+                in_win = True
+                remaining = max(remaining, (e - cur) * 60)
+        else:  # 跨零点：区间 [s, e+1440)
+            c2 = cur if cur >= s else cur + 1440
+            if s <= c2 < e + 1440:
+                in_win = True
+                remaining = max(remaining, (e + 1440 - c2) * 60)
+    return in_win, remaining
+
+
+# ================= sqlite 段索引（单表账本）=================
+
+db_conn = None
+db_lock = threading.Lock()
+
+
+def db_init():
+    global db_conn
+    db_conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    db_conn.execute('''CREATE TABLE IF NOT EXISTS segments(
+        channel INTEGER,
+        fname   TEXT,
+        size    INTEGER,
+        mtime   REAL,
+        moved_at TEXT,
+        PRIMARY KEY(channel, fname))''')
+    db_conn.execute('''CREATE TABLE IF NOT EXISTS meta(
+        k TEXT PRIMARY KEY,
+        v TEXT)''')
+    db_conn.commit()
+
+
+def db_meta_get(key):
+    with db_lock:
+        row = db_conn.execute('SELECT v FROM meta WHERE k=?', (key,)).fetchone()
+    return row[0] if row else None
+
+
+def db_meta_set(key, value):
+    with db_lock:
+        db_conn.execute('INSERT OR REPLACE INTO meta VALUES(?,?)', (key, str(value)))
+        db_conn.commit()
+
+
+def db_meta_del(key):
+    with db_lock:
+        db_conn.execute('DELETE FROM meta WHERE k=?', (key,))
+        db_conn.commit()
+
+
+def db_insert(channel, fname, size, mtime):
+    with db_lock:
+        db_conn.execute('INSERT OR REPLACE INTO segments VALUES(?,?,?,?,?)',
+                        (channel, fname, size, mtime, ymd()))
+        db_conn.commit()
+
+
+def db_delete(channel, fnames):
+    if not fnames:
+        return
+    with db_lock:
+        db_conn.executemany('DELETE FROM segments WHERE channel=? AND fname=?',
+                            [(channel, f) for f in fnames])
+        db_conn.commit()
+
+
+def db_delete_channel(channel):
+    with db_lock:
+        db_conn.execute('DELETE FROM segments WHERE channel=?', (channel,))
+        db_conn.commit()
+
+
+def db_fnames(channel):
+    with db_lock:
+        rows = db_conn.execute('SELECT fname FROM segments WHERE channel=?', (channel,)).fetchall()
+    return {r[0] for r in rows}
+
+
+# ================= 频道状态（核心数据结构）=================
+
+class ChannelState:
+    """每频道一个实例：ordered[] 按 id 升序（唯一排序规则），播放头记 seq 值"""
+
+    def __init__(self, name, task_info):
+        self.name = name
+        self.task = dict(task_info)
+        self.channel = int(task_info['channel'])
+        self.TARGETDURATION = int(task_info.get('TARGETDURATION') or 3)
+        self.keep_hours = float(task_info.get('keepHours') or KEEP_HOURS_DEFAULT)
+        self.thread_count = int(task_info.get('threadCount') or THREAD_COUNT_DEFAULT)
+        self.recordWindows = task_info.get('recordWindows', '')
+        self.windows = parse_windows(self.recordWindows)
+        # 分片 id 是否 +1 连续（序号命名源=是；时间戳命名源如 20261211223524.ts=否）
+        # 是：下发 m3u8 时缓存断档处自动插 DISCONTINUITY（防 vlc 卡顿）
+        # 否：不打该标签（时间戳名 +1 检查必然处处断档，打了反而播不了，PTS 本身连续）
+        self.id_lianxu = task_info.get('idLianxu', 'yes') != 'no'
+        self.hdd_dir = os.path.join(HDD_ROOT, f'ch{self.channel}')
+        self.ramdisk_base = os.path.join(RAMDISK_ROOT, f'fhws_{self.channel}_')
+        # 运行时状态
+        self.lock = threading.Lock()
+        self.ids = []           # 已入库分片 id，升序（ordered 的实体）
+        self.fn = {}            # id -> 文件名
+        self.anchor_seq = 0     # 播放锚点分片 id（0=未开播/被重置）
+        self.anchor_stamp = 0.0
+        self.playhead_seq = 0   # 最后已下发 seq
+        self.reqStamp = 0.0     # 最后点播请求时间（m3u8/ts 均刷新）
+        self.m3u8_content = ''
+        self.proc_started = 0.0  # 录制进程启动时间（0=未知/未运行）
+        self.proc_limit = 0      # 录制进程的 --live-record-limit（秒）
+        self.epoch_cap = 0       # 回绕纪元上限：id >= 该值的分片都是旧纪元残留，拒绝入库
+        self.transfer_count = 0
+        self.last_prod_ts = time.time()   # 最近一次确认下载器在产出的时刻（搬运线 sighting / CPU 增量）
+        self.last_cpu_total = None        # 上次采样的下载器 CPU 时间（判活用）
+        self.fail_count = 0               # 连续快速失败次数（起录后很快退出），用于退避
+        self.last_launch_ts = 0.0         # 最近一次起录时刻（0=从未起录，不参与退避判定）
+        self.wrap_quarantine = {}         # 疑似回绕隔离区：fid -> fname（未入库、不服务、不删旧分片）
+        self.last_slot_log = 0.0          # 并发槽位让位日志的节流时间戳
+        self.wrap_quarantine_dir = os.path.join(HDD_ROOT, f'quarantine_ch{self.channel}')
+        try:
+            os.makedirs(self.hdd_dir, exist_ok=True)
+        except Exception as e:
+            print(f'[初始化] HDD 目录创建失败 {self.hdd_dir}: {e}（请检查配置 HDD_DIR）', ymd())
+
+    # ---- 模板兼容属性（index.html 使用 env.xxx）----
+    @property
+    def ts_count(self):
+        return len(self.ids)
+
+    @property
+    def CACHETSCOUNT(self):
+        return self.max_segments()
+
+    # ---- 基本派生 ----
+    def max_segments(self):
+        """keepHours 折算的分片数上限"""
+        return max(10, int(self.keep_hours * 3600 / max(1, self.TARGETDURATION)))
+
+    def watched(self):
+        return (time.time() - self.reqStamp) < WATCH_INTERVAL
+
+    def watch_dir(self):
+        """ramdisk 中转目录：0____ 优先，其次 fhws_{channel}_ 下第一个 0* 子目录"""
+        exact = os.path.join(self.ramdisk_base, '0____')
+        if os.path.isdir(exact):
+            return exact
+        if os.path.isdir(self.ramdisk_base):
+            try:
+                subs = [d for d in os.listdir(self.ramdisk_base)
+                        if d.startswith('0') and os.path.isdir(os.path.join(self.ramdisk_base, d))]
+                if subs:
+                    return os.path.join(self.ramdisk_base, subs[0])
+            except OSError:
+                pass
+        return exact
+
+    def rebuild_from_disk(self):
+        """以磁盘为准重建 ordered（文件系统=事实来源）。
+
+        含回绕自愈：程序崩溃可能打断回绕清理，磁盘上残留新旧两个纪元的
+        分片（旧=大 id+旧 mtime；新=小 id+新 mtime）。若只按 id 排序吸收，
+        最小 id 会变成新纪元的小 id，运行中的回绕检测（新 id < 当前最小 id）
+        永远不再触发，污染无法自愈。自愈规则与运行中一致——按 mtime 找到
+        最新分片，若其 id 远小于磁盘最大 id（回绕特征），删除全部 id 更大的
+        旧纪元残留，播放头归零。
+        """
+        triples = []
+        if os.path.isdir(self.hdd_dir):
+            for f in os.listdir(self.hdd_dir):
+                if f.endswith('.ts'):
+                    m = re.search(r'\d+', f)
+                    if m:
+                        try:
+                            mt = os.stat(os.path.join(self.hdd_dir, f)).st_mtime
+                        except OSError:
+                            continue
+                        triples.append((int(m.group()), f, mt))
+        triples.sort()
+        healed = False
+        if triples:
+            # 自愈①：mtime 回绕特征（最新分片的 id 远小于最大 id）
+            newest_id, _, _ = max(triples, key=lambda x: x[2])
+            max_id = triples[-1][0]
+            if newest_id < max_id - WRAP_GAP:
+                old = [(i, f) for i, f, _ in triples if i > newest_id]
+                for i, f in old:
+                    try:
+                        os.remove(os.path.join(self.hdd_dir, f))
+                    except OSError:
+                        pass
+                db_delete(self.channel, [f for _, f in old])
+                triples = [(i, f, mt) for i, f, mt in triples if i <= newest_id]
+                healed = True
+                print(f'[回绕] {self.name} ch{self.channel} 自愈：最新分片 id={newest_id} '
+                      f'远小于磁盘最大 id={max_id}（源站重置特征），删除旧纪元残留 {len(old)} 片', ymd())
+        # 自愈②：持久化的 epoch_cap（运行中检测到回绕后崩溃重启的场景）
+        cap = db_meta_get(f'epoch_cap:{self.channel}')
+        if cap:
+            self.epoch_cap = int(cap)
+            residue = [(i, f) for i, f, _ in triples if i >= self.epoch_cap]
+            if residue:
+                for i, f in residue:
+                    try:
+                        os.remove(os.path.join(self.hdd_dir, f))
+                    except OSError:
+                        pass
+                db_delete(self.channel, [f for _, f in residue])
+                triples = [(i, f, mt) for i, f, mt in triples if i < self.epoch_cap]
+                healed = True
+        pairs = sorted((i, f) for i, f, _ in triples)
+        self.ids = [i for i, _ in pairs]
+        self.fn = dict(pairs)
+        if healed:
+            self.reset_playback()
+
+    def reset_playback(self):
+        """播放头归零：回绕清空/手动清缓存后调用"""
+        self.anchor_seq = 0
+        self.anchor_stamp = 0.0
+        self.playhead_seq = 0
+        self.m3u8_content = ''
+
+
+states = {}    # name -> ChannelState
+ts_task = {}   # 模板兼容：name -> {**task, 'env': state}
+monitor_threads = {}
+monitor_flags = {}
+global_threads_started = False
+
+
+def get_channel_state(channel):
+    for state in states.values():
+        if state.channel == channel:
+            return state
+    return None
+
+
+# ================= 搬运线程（ramdisk → HDD）=================
+
+def transfer_loop():
+    print('[搬运] 线程启动', ymd())
+    prev_sizes = {}  # channel -> {fname: size}，用于"两次轮询大小一致"判定
+    last_wm_log = 0.0
+    while not exit_flag:
+        try:
+            total = 0
+            for state in list(states.values()):
+                wdir = state.watch_dir()
+                if not os.path.isdir(wdir):
+                    prev_sizes.pop(state.channel, None)
+                    continue
+                cur_sizes = {}
+                candidates = []
+                seen_any = False
+                for fname in os.listdir(wdir):
+                    if fname.endswith('.tmp'):   # .tmp 半成品跳过，但说明下载器在产出
+                        seen_any = True
+                        continue
+                    if not fname.endswith('.ts'):
+                        continue
+                    path = os.path.join(wdir, fname)
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    seen_any = True
+                    cur_sizes[fname] = st.st_size
+                    total += st.st_size
+                    # 完整分片双条件之二：相邻两次轮询大小一致
+                    if prev_sizes.get(state.channel, {}).get(fname) == st.st_size:
+                        candidates.append((fname, st.st_size, st.st_mtime))
+                if seen_any:
+                    state.last_prod_ts = time.time()   # 目录里有文件 = 下载器在产出
+                prev_sizes[state.channel] = cur_sizes
+                # 候选按 id 升序搬运（单窗口内保证 HDD 顺序写入）
+                candidates.sort(key=lambda x: int(re.search(r'\d+', x[0]).group()))
+                # 攒批模式：HDD 分片充足（>= TRANSFER_BATCH_HDD_MIN）时，ramdisk 最老就绪分片
+                # 存放超过 TRANSFER_BATCH_AGE_SEC 才批量转移——降低 HDD 频繁小写入；
+                # HDD 分片不足时维持逐片快转（保证开播有货）
+                if candidates and len(state.ids) >= TRANSFER_BATCH_HDD_MIN:
+                    oldest = min(mtime for _, _, mtime in candidates)
+                    if time.time() - oldest < TRANSFER_BATCH_AGE_SEC:
+                        candidates = []   # 未到攒批时限，本轮不搬（下轮 2.5s 后再看）
+                for fname, size, mtime in candidates:
+                    if exit_flag:
+                        break
+                    transfer_one(state, wdir, fname, size, mtime)
+            # ramdisk 水位日志（每分钟最多一条）
+            if time.time() - last_wm_log > 60:
+                mb = total / 1024 / 1024
+                level = '危险' if total > TRANSFER_CRITICAL_MB * 1024 * 1024 else \
+                        ('警戒' if total > TRANSFER_WARN_MB * 1024 * 1024 else '正常')
+                print(f'[搬运] ramdisk 中转占用 {mb:.1f}MB ({level})', ymd())
+                last_wm_log = time.time()
+        except Exception as e:
+            print(f'[搬运] 发生错误: {e}', ymd())
+            traceback.print_exc()
+        sleep_intervals(TRANSFER_INTERVAL)
+
+
+def transfer_one(state, wdir, fname, size, mtime):
+    src = os.path.join(wdir, fname)
+    m = re.search(r'\d+', fname)
+    if not m:
+        return
+    fid = int(m.group())
+    with state.lock:
+        cur_min = state.ids[0] if state.ids else None
+        dup = fid in state.fn
+        cap = state.epoch_cap
+    if cap and fid >= cap:
+        # 旧纪元残留（回绕后迟到的旧 id 文件），丢弃
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+        return
+    if dup:
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+        return
+    if cur_min is not None and fid < cur_min - WRAP_GAP:
+        # 疑似回绕：先隔离（文件搬入隔离目录，未入库、对播放不可见、不动旧分片）。
+        # 广告插入的 id 波动也可能变小（用户实测场景），隔离区攒满 WRAP_CONFIRM_COUNT
+        # 才确认真回绕；期间只要正常大 id 分片恢复入库，就判误报、静默丢弃隔离区。
+        with state.lock:
+            if fid in state.wrap_quarantine:
+                return  # 已隔离过，重复文件丢弃
+            state.wrap_quarantine[fid] = fname
+            qcount = len(state.wrap_quarantine)
+        qdir = state.wrap_quarantine_dir
+        try:
+            os.makedirs(qdir, exist_ok=True)
+            shutil.move(src, os.path.join(qdir, fname))
+        except Exception as e:
+            print(f'[回绕] {state.name} {fname} 隔离失败: {e}', ymd())
+            with state.lock:
+                state.wrap_quarantine.pop(fid, None)
+            return
+        if qcount == 1 or qcount % 50 == 0:
+            print(f'[回绕] {state.name} ch{state.channel} 疑似分片入隔离 '
+                  f'{qcount}/{WRAP_CONFIRM_COUNT}（最新 {fname}，id={fid}）', ymd())
+        if qcount >= WRAP_CONFIRM_COUNT:
+            confirm_wrap(state, cur_min)
+        return
+    if cur_min is not None and fid < cur_min:
+        # 小幅序号回退 = 迟到的旧分片：丢弃文件、不动任何状态
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+        return
+    dest = os.path.join(state.hdd_dir, fname)
+    tmp_dest = dest + '.part'
+    try:
+        shutil.copyfile(src, tmp_dest)
+        os.replace(tmp_dest, dest)   # 同卷原子改名，HDD 目录里只会出现完整文件
+        os.remove(src)
+    except Exception as e:
+        print(f'[搬运] {state.name} {fname} 复制失败: {e}', ymd())
+        try:
+            if os.path.exists(tmp_dest):
+                os.remove(tmp_dest)
+        except OSError:
+            pass
+        return
+    db_insert(state.channel, fname, size, mtime)
+    with state.lock:
+        if fid in state.fn:
+            return
+        bisect.insort(state.ids, fid)
+        state.fn[fid] = fname
+        state.transfer_count += 1
+        n = state.transfer_count
+        qfiles = list(state.wrap_quarantine.values())
+        state.wrap_quarantine.clear()
+    if qfiles:
+        # 正常分片恢复入库 = 隔离区是误报（迟到旧片/广告 id 波动），静默丢弃
+        print(f'[回绕] {state.name} ch{state.channel} 正常分片恢复入库，'
+              f'隔离区 {len(qfiles)} 片判为误报，丢弃', ymd())
+        for f in qfiles:
+            try:
+                os.remove(os.path.join(state.wrap_quarantine_dir, f))
+            except OSError:
+                pass
+    if n % 50 == 1:
+        print(f'[搬运] {state.name} ch{state.channel} 累计 {n} 片，最新 {fname} ({size}B)，存量 {len(state.ids)}', ymd())
+
+
+def confirm_wrap(state, old_min):
+    """回绕确认（隔离区攒满 WRAP_CONFIRM_COUNT 才到这里）：
+    删旧纪元全部分片 + 播放头归零 + epoch_cap 持久化，再吸收隔离区里的新纪元首批分片"""
+    print(f'[回绕] {state.name} ch{state.channel} 隔离区攒满 {WRAP_CONFIRM_COUNT} 片，'
+          f'确认源站序号重置（新 id < {old_min}），删除全部旧纪元分片并吸收隔离区', ymd())
+    wipe_old_epoch(state, old_min)
+    with state.lock:
+        qitems = sorted(state.wrap_quarantine.items())
+        state.wrap_quarantine.clear()
+    admitted = 0
+    for fid, fname in qitems:
+        src = os.path.join(state.wrap_quarantine_dir, fname)
+        dest = os.path.join(state.hdd_dir, fname)
+        try:
+            if os.path.exists(dest):
+                os.remove(src)
+            else:
+                os.replace(src, dest)
+            db_insert(state.channel, fname, os.path.getsize(dest), os.path.getmtime(dest))
+            with state.lock:
+                if fid not in state.fn:
+                    bisect.insort(state.ids, fid)
+                    state.fn[fid] = fname
+                    admitted += 1
+        except Exception as e:
+            print(f'[回绕] {state.name} 吸收隔离分片 {fname} 失败: {e}', ymd())
+    print(f'[回绕] {state.name} ch{state.channel} 吸收新纪元分片 {admitted} 片，'
+          f'当前存量 {len(state.ids)}', ymd())
+
+
+def wipe_old_epoch(state, old_min):
+    """回绕处理：立即删除该频道全部 id >= old_min 的旧分片（无论是否在播放）"""
+    print(f'[回绕] {state.name} ch{state.channel} 检测到源站序号重置'
+          f'（新 id < 当前最小 id {old_min}），立即删除全部旧分片、播放头归零', ymd())
+    with state.lock:
+        doomed = [i for i in state.ids if i >= old_min]
+        fnames = [state.fn[i] for i in doomed]
+        for i in doomed:
+            del state.fn[i]
+        state.ids = [i for i in state.ids if i < old_min]
+        state.epoch_cap = old_min
+        db_meta_set(f'epoch_cap:{state.channel}', old_min)   # 持久化：防崩溃重启后旧纪元残留复活
+        state.reset_playback()
+    db_delete(state.channel, fnames)
+    for f in fnames:
+        try:
+            os.remove(os.path.join(state.hdd_dir, f))
+        except OSError:
+            pass
+    # ramdisk 残留的旧纪元分片一并清掉（新纪元 id < old_min，不受影响）
+    try:
+        wdir = state.watch_dir()
+        for f in os.listdir(wdir):
+            if not f.endswith('.ts'):
+                continue
+            m = re.search(r'\d+', f)
+            if m and int(m.group()) >= old_min:
+                try:
+                    os.remove(os.path.join(wdir, f))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+# ================= 清理线程（HDD 滚动淘汰）=================
+
+def cleanup_loop():
+    print('[清理] 线程启动', ymd())
+    _hdd_missing_log = 0.0
+    _free_log = 0.0
+    while not exit_flag:
+        try:
+            for state in list(states.values()):
+                if state.watched():
+                    # 点播中 = 持续删除由播放本身完成：只删播放头之前、留缓冲，
+                    # 绝不碰播放头之后的任何分片（v4 语义：看完即删，与下载无关）
+                    if not state.anchor_seq:
+                        continue
+                    deleted = []
+                    with state.lock:
+                        i = bisect.bisect_left(state.ids, state.anchor_seq)
+                        keep_from = max(0, i - PLAY_BUFF_KEEP)
+                        for _ in range(keep_from):
+                            fid = state.ids[0]
+                            fname = state.fn.pop(fid)
+                            state.ids.pop(0)
+                            deleted.append(fname)
+                    if deleted:
+                        for fname in deleted:
+                            try:
+                                os.remove(os.path.join(state.hdd_dir, fname))
+                            except OSError:
+                                pass
+                        db_delete(state.channel, deleted)
+                        print(f'[清理] {state.name} 点播中：删除播放头({state.anchor_seq})之前 '
+                              f'{len(deleted)} 片，留 {PLAY_BUFF_KEEP} 片缓冲', ymd())
+                    continue
+                deleted = []
+                with state.lock:
+                    maxn = state.max_segments()
+                    while len(state.ids) > maxn:
+                        fid = state.ids[0]
+                        fname = state.fn.pop(fid)
+                        state.ids.pop(0)
+                        deleted.append(fname)
+                if deleted:
+                    for fname in deleted:
+                        try:
+                            os.remove(os.path.join(state.hdd_dir, fname))
+                        except OSError:
+                            pass
+                    db_delete(state.channel, deleted)
+                    print(f'[清理] {state.name} 删除最旧 {len(deleted)} 个分片'
+                          f'（超 keepHours={state.keep_hours}h 上限 {state.max_segments()} 片）', ymd())
+            # 兜底收缩：HDD 卷空闲低于 FREE_MIN_GB 绝对下限 → 非点播频道强制删最旧
+            # （用绝对 GB 不用百分比：大盘百分比天然低但绝对量充裕，百分比线会误伤）
+            try:
+                if not os.path.isdir(HDD_ROOT):
+                    if time.time() - _hdd_missing_log > 600:
+                        print(f'[兜底] HDD_ROOT 不存在: {HDD_ROOT}（请检查配置 HDD_DIR）', ymd())
+                        _hdd_missing_log = time.time()
+                else:
+                    usage = shutil.disk_usage(HDD_ROOT)
+                    free_gb = usage.free / (1024 ** 3)
+                    if free_gb < FREE_MIN_GB:
+                        if time.time() - _free_log > 60:   # 节流：每分钟最多一条
+                            print(f'[兜底] HDD 空闲 {free_gb:.1f}GB < {FREE_MIN_GB}GB，强制收缩中', ymd())
+                            _free_log = time.time()
+                        # 轮转收缩：每轮从每个非点播频道各删 1 片最旧，均匀降级；
+                        # 每频道保留最新 SHRINK_RESERVE 片，绝不把任何频道清空；
+                        # 回升到目标值即停（目标 = 触发线 + 10GB）
+                        stop_gb = FREE_MIN_GB + 10
+                        cands = [s for s in list(states.values()) if not s.watched()]
+                        removed_by_ch = {}
+                        while free_gb < stop_gb:
+                            progressed = False
+                            for state in cands:
+                                if free_gb >= stop_gb:
+                                    break
+                                with state.lock:
+                                    if len(state.ids) <= SHRINK_RESERVE:
+                                        continue
+                                    fid = state.ids[0]
+                                    fname = state.fn.pop(fid)
+                                    state.ids.pop(0)
+                                try:
+                                    os.remove(os.path.join(state.hdd_dir, fname))
+                                except OSError:
+                                    pass
+                                db_delete(state.channel, [fname])
+                                removed_by_ch[state.channel] = removed_by_ch.get(state.channel, 0) + 1
+                                progressed = True
+                                usage = shutil.disk_usage(HDD_ROOT)
+                                free_gb = usage.free / (1024 ** 3)
+                            if not progressed:
+                                break
+                        if removed_by_ch:
+                            detail = '，'.join(f'ch{ch}删{n}片' for ch, n in removed_by_ch.items())
+                            print(f'[兜底] 本轮收缩完成：{detail}，'
+                                  f'空闲回升至 {free_gb:.1f}GB'
+                                  f'（每频道保留最新 {SHRINK_RESERVE} 片）', ymd())
+            except Exception as e:
+                print(f'[兜底] 磁盘检查失败: {e}', ymd())
+        except Exception as e:
+            print(f'[清理] 发生错误: {e}', ymd())
+            traceback.print_exc()
+        sleep_intervals(CLEANUP_INTERVAL)
+
+
+# ================= 对账线程（低频一致性保障）=================
+
+def reconcile_loop():
+    print('[对账] 线程启动', ymd())
+    while not exit_flag:
+        sleep_intervals(RECONCILE_INTERVAL)
+        if exit_flag:
+            break
+        try:
+            for state in list(states.values()):
+                with state.lock:
+                    state.rebuild_from_disk()  # 磁盘为准（兜住崩溃/手工删文件/清理被打断）
+                disk = {state.fn[i] for i in state.ids}
+                rows = db_fnames(state.channel)
+                for f in disk - rows:
+                    p = os.path.join(state.hdd_dir, f)
+                    try:
+                        st = os.stat(p)
+                        db_insert(state.channel, f, st.st_size, st.st_mtime)
+                    except OSError:
+                        pass
+                stale = rows - disk
+                if stale:
+                    db_delete(state.channel, list(stale))
+                if (disk - rows) or stale:
+                    print(f'[对账] {state.name} 磁盘 {len(disk)} 片，索引补 {len(disk - rows)} 删 {len(stale)}', ymd())
+            # 清理 SAVE_DIR 意外生成的 mp4（原逻辑迁移，体积大尽早删）
+            if os.path.isdir(SAVE_DIR):
+                for f in os.listdir(SAVE_DIR):
+                    if f.endswith('.mp4'):
+                        try:
+                            os.remove(os.path.join(SAVE_DIR, f))
+                        except OSError:
+                            pass
+        except Exception as e:
+            print(f'[对账] 发生错误: {e}', ymd())
+            traceback.print_exc()
+
+
+# ================= 录制线程（每频道一个：预录调度 + 进程守护）=================
+
+def find_m3u8dl_process(channel):
+    marker = f'fhws_{channel}_'
+    try:
+        for process in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
+            try:
+                if process.info['name'] == M3U8DL_EXE and \
+                        marker in ' '.join(process.info['cmdline'] or []):
+                    return process, time.time() - process.info['create_time']
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None, 0.0
+
+
+def prog_path(p):
+    """相对路径按程序所在目录解析成绝对路径（不依赖进程工作目录）"""
+    if os.path.isabs(p):
+        return p
+    return os.path.join(startup_directory, p)
+
+
+def kill_process(proc):
+    try:
+        os.system(f'taskkill /F /PID {proc.pid}')
+    except Exception as e:
+        print(f'taskkill 失败: {e}', ymd())
+    time.sleep(3.5)
+
+
+def _kill_all_recorders():
+    """按下载器 exe 名杀掉全部 N_m3u8DL-RE 录制进程（退出/重启时防孤儿）。
+
+    只按进程名匹配：本程序（latetv.py / latetv.exe）与下载器不同名，不会误杀自己。
+    不复用 kill_process（它每个进程睡 3.5s），退出场景要快。
+    """
+    import psutil
+    target = os.path.basename(getattr(sys.modules[__name__], 'M3U8DL_EXE', 'N_m3u8DL-RE.exe')).lower()
+    victims = []
+    for p in psutil.process_iter(['name']):
+        try:
+            if p.info['name'] and p.info['name'].lower() == target:
+                victims.append(p)
+        except Exception:
+            continue
+    for p in victims:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    if victims:
+        _, alive = psutil.wait_procs(victims, timeout=3)
+        for p in alive:          # 3 秒还没死（罕见）再补刀
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    return len(victims)
+
+
+def clear_stale_files(state):
+    """清空 ramdisk 中转目录的全部残留文件。
+
+    仅在下载器进程不在运行时调用（起录前/强杀后/程序启动），
+    此时目录里的文件必然是死会话孤儿——不清理的话，残留分片会和
+    新会话分片混进同一轮搬运候选，按 id 升序排序后小 id 残留先入库
+    （此时 ids 为空，回绕检测无从比对），造成新旧纪元共存污染。
+    """
+    wdir = state.watch_dir()
+    if not os.path.isdir(wdir):
+        return
+    for fname in os.listdir(wdir):
+        try:
+            os.remove(os.path.join(wdir, fname))
+        except OSError:
+            pass
+
+
+def build_record_command(state, best_stream, limit_sec):
+    """构建起录参数列表（绝不走 shell：URL 带签名参数 &txSecret=..&txTime=.. 时，
+    cmd 会把 & 当命令分隔符截断 URL，txTime 被当独立命令执行 → 403）"""
+    hh = limit_sec // 3600
+    mm = (limit_sec % 3600) // 60
+    ss = limit_sec % 60
+    limit_str = f'{hh:02d}:{mm:02d}:{ss:02d}'
+    exe = M3U8DL_EXE
+    if not os.path.isabs(exe):
+        cand = prog_path(exe)
+        if os.path.isfile(cand):
+            exe = cand
+    args = [exe]
+    if M3U8DL_EXTRA_PARAM:
+        args += shlex.split(M3U8DL_EXTRA_PARAM)
+    args += ['--thread-count', str(state.thread_count),
+             '--live-record-limit', limit_str,
+             '--save-dir', SAVE_DIR,
+             f'--tmp-dir={RAMDISK_ROOT}',
+             '--save-name', f'fhws_{state.channel}_',
+             best_stream]
+    if state.task.get('Proxy'):
+        args += ['--custom-proxy', state.task['Proxy']]
+    return args
+
+
+def _count_record_procs():
+    """统计当前在跑的下载器进程数（按 exe 绝对路径精确匹配，覆盖所有频道）"""
+    exe = os.path.normcase(os.path.join(startup_directory, M3U8DL_EXE))
+    n = 0
+    for proc in psutil.process_iter(['exe']):
+        try:
+            if proc.info['exe'] and os.path.normcase(proc.info['exe']) == exe:
+                n += 1
+        except Exception:
+            continue
+    return n
+
+
+def recorder_loop(state):
+    if not state.task.get('enabled', True):
+        print(f"[录制] {state.name} [ch{state.channel}] 已停用（enabled=false），不启动预录", ymd())
+        return
+    print(f"[录制] 启动 {state.name} [ch{state.channel}] 预录窗口:{state.recordWindows or '未配置(不录制)'}", ymd())
+    while monitor_flags.get(state.name) and not exit_flag:
+        try:
+            in_win, remaining = window_state(state.windows)
+            proc, elapsed = find_m3u8dl_process(state.channel)
+            now = time.time()
+            if proc:
+                if not state.proc_started:
+                    state.proc_started = now - elapsed
+                    state.proc_limit = 0  # 来源不明的进程，limit 未知
+                if elapsed > QUICK_FAIL_SEC:
+                    state.fail_count = 0   # 稳定运行过 = 上次起录成功，重置退避
+                # 产出活性判活：新架构下搬运线程几秒内就搬走分片，中转目录在两次
+                # 播放列表刷新(13~15s)之间是空的——"目录里没文件"≠"卡住"。
+                # 用两个信号确认产出：① 搬运线看到/搬走任何文件（transfer_loop 维护
+                # last_prod_ts）；② 下载器 CPU 时间增量（下载解复用写盘必然耗 CPU，
+                # 挂死进程增量≈0）
+                try:
+                    cpu = sum(proc.cpu_times()[:2])
+                except Exception:
+                    cpu = None
+                if cpu is not None and state.last_cpu_total is not None \
+                        and cpu - state.last_cpu_total > 0.2:
+                    state.last_prod_ts = now
+                state.last_cpu_total = cpu
+                last_dl = now - state.last_prod_ts
+                # 卡住检测：运行一段时间后长时间无任何产出信号 → 杀掉，下一轮自动重启
+                if elapsed > STUCK_KILL_MIN_ELAPSED and last_dl > STUCK_KILL_SEC:
+                    print(f'[录制] {state.name} 疑似卡住（{last_dl:.0f}s 无新文件），强制重启', ymd())
+                    kill_process(proc)
+                    clear_stale_files(state)
+                    state.proc_started = 0
+                    state.proc_limit = 0
+                elif not in_win:
+                    # 窗口已结束仍存活：正常由 --live-record-limit 自行退出，超宽限才强杀
+                    if state.proc_limit:
+                        overdue = now - state.proc_started - state.proc_limit
+                    else:
+                        overdue = elapsed - KILL_GRACE_SEC
+                    if overdue > KILL_GRACE_SEC:
+                        print(f'[录制] {state.name} 窗口已结束，进程超宽限 {KILL_GRACE_SEC}s 未退出，强制结束', ymd())
+                        kill_process(proc)
+                        clear_stale_files(state)
+                        state.proc_started = 0
+                        state.proc_limit = 0
+            else:
+                state.proc_started = 0
+                state.proc_limit = 0
+                if in_win and remaining >= 30:
+                    # 全局并发上限：同时最多 MAX_RECORD_PROCS 个下载器进程；
+                    # 槽满本轮不起录（不排队）：下轮再看，窗口过了自然放弃，
+                    # 窗口还剩几分钟则起录剩余时长（limit=remaining 天然支持）
+                    running = _count_record_procs()
+                    if running >= MAX_RECORD_PROCS:
+                        if time.time() - state.last_slot_log > 120:
+                            print(f'[录制] {state.name} ch{state.channel} 已有 {running}/{MAX_RECORD_PROCS} 个'
+                                  f'录制进程在跑，本频道本轮让位（窗口剩 {remaining:.0f}s，到点未轮到即放弃）', ymd())
+                            state.last_slot_log = time.time()
+                    else:
+                        # 快速失败退避：上次起录后不足 QUICK_FAIL_SEC 就死了 = 源站故障，
+                        # 指数退避后再试，避免死源每 ~10s 无限重启刷进程
+                        if state.last_launch_ts and now - state.last_launch_ts < QUICK_FAIL_SEC:
+                            state.fail_count += 1
+                            backoff = min(BACKOFF_BASE_SEC * (2 ** min(state.fail_count - 1, 5)),
+                                          BACKOFF_MAX_SEC)
+                            print(f'[录制] {state.name} ch{state.channel} 上次起录 '
+                                  f'{now - state.last_launch_ts:.0f}s 即退出（连续第 {state.fail_count} 次失败），'
+                                  f'退避 {backoff:.0f}s 后重试', ymd())
+                            state.last_launch_ts = 0
+                            sleep_intervals(backoff)
+                            continue
+                        # 窗口内、有槽位、无进程 → 起录；limit = 窗口剩余时长，到点优雅自退
+                        clear_stale_files(state)
+                        best_stream = state.task['url']
+                        try:
+                            best_stream = get_best_stream_url(state.task['url'], state.task.get('Proxy') or None)
+                        except Exception as e:
+                            print(f'get_best_stream_url Error: {e}')
+                        limit = int(remaining)
+                        args = build_record_command(state, best_stream, limit)
+                        print(f'[录制] {state.name} ch{state.channel} 起录，窗口剩余 {remaining:.0f}s，limit={limit}s', ymd())
+                        print(' '.join(args))
+                        # 参数列表直接 Popen（不走 shell）：URL 含 & ? 等特殊字符原样传给下载器
+                        subprocess.Popen(args, cwd=startup_directory)
+                        state.proc_started = time.time()
+                        state.proc_limit = limit
+                        state.last_launch_ts = time.time()
+                        state.last_prod_ts = time.time()   # 起录即视为产出起点
+                        state.last_cpu_total = None
+                        time.sleep(5.5)
+        except Exception as e:
+            print(f'[录制] {state.name} 发生错误: {e}', ymd())
+            traceback.print_exc()
+        sleep_intervals(5)
+    print(f'{state.name} [ch{state.channel}] 录制线程结束', ymd())
+
+
+# ================= 线程启停 =================
+
+def stop_monitoring(task_name):
+    if task_name in monitor_flags:
+        monitor_flags[task_name] = False
+        thread = monitor_threads.get(task_name)
+        if thread:
+            thread.join(timeout=10)
+        monitor_threads.pop(task_name, None)
+        monitor_flags.pop(task_name, None)
+
+
+def start_global_threads():
+    global global_threads_started
+    if global_threads_started:
+        return
+    global_threads_started = True
+    threading.Thread(target=transfer_loop, daemon=True).start()
+    threading.Thread(target=cleanup_loop, daemon=True).start()
+    threading.Thread(target=reconcile_loop, daemon=True).start()
+
+
+def start_all_monitoring__():
+    global states, ts_task
+    dict_task = load_tasks()
+    for name in list(monitor_flags):
+        stop_monitoring(name)
+    states = {}
+    ts_task = {}
+    db_init()
+    for name, task_info in dict_task.items():
+        state = ChannelState(name, task_info)
+        state.rebuild_from_disk()  # 启动扫盘一次，重建列表（文件系统=事实来源）
+        clear_stale_files(state)   # 启动时清空 ramdisk 残留（下载器未运行，全是死会话孤儿）
+        states[name] = state
+        ts_task[name] = {**task_info, 'env': state}
+        print(f'[初始化] {name} ch{state.channel} 磁盘分片 {len(state.ids)} 个，'
+              f'窗口:{state.recordWindows or "(未配置)"}', ymd())
+    for name, st in states.items():
+        if not st.task.get('enabled', True):
+            print(f'[初始化] {name} ch{st.channel} 已停用（存量缓存仍可点播）', ymd())
+            continue
+        monitor_flags[name] = True
+        t = threading.Thread(target=recorder_loop, args=(states[name],), daemon=True)
+        t.start()
+        monitor_threads[name] = t
+    start_global_threads()
+
+
+def start_all_monitoring():
+    threading.Thread(target=start_all_monitoring__).start()
+
+
+# ================= 页面与管理接口 =================
+
+def db_channel_stats(channel):
+    """分片数/总字节/最新分片时间（sqlite 账本，一条查询）"""
+    try:
+        with db_lock:
+            row = db_conn.execute(
+                'SELECT COUNT(*), COALESCE(SUM(size),0), COALESCE(MAX(mtime),0) '
+                'FROM segments WHERE channel=?', (channel,)).fetchone()
+        return int(row[0]), int(row[1]), float(row[2])
+    except Exception:
+        return 0, 0, 0.0
+
+
+def fmt_hms(sec):
+    sec = int(sec)
+    h, m = sec // 3600, (sec % 3600) // 60
+    if h >= 24:
+        return f'{h // 24}d{h % 24}h{m:02d}m'
+    return f'{h}h{m:02d}m'
+
+
+def fmt_size(n):
+    if n >= 1024 ** 3:
+        return f'{n / 1024 ** 3:.1f} GB'
+    if n >= 1024 ** 2:
+        return f'{n / 1024 ** 2:.1f} MB'
+    return f'{n / 1024:.0f} KB'
+
+
+def next_window_text(windows):
+    """下一个窗口的开始时刻文本（当前已在窗口内则返回''）"""
+    now = datetime.now()
+    cur = now.hour * 60 + now.minute
+    best = None
+    for s, e in windows:
+        start_s = s if s > cur else s + 1440   # 明天
+        if best is None or start_s < best:
+            best = start_s
+    if best is None:
+        return ''
+    d = now + timedelta(minutes=best - cur)
+    return d.strftime('%H:%M')
+
+
+def window_end_text(windows):
+    """当前所在窗口的结束时刻文本"""
+    now = datetime.now()
+    cur = now.hour * 60 + now.minute
+    for s, e in windows:
+        if s <= e and s <= cur < e:
+            return (now + timedelta(minutes=e - cur)).strftime('%H:%M')
+        if s > e and (cur >= s or cur < e):  # 跨零点
+            adv = (e + 1440 - cur) if cur >= s else (e - cur)
+            return (now + timedelta(minutes=adv)).strftime('%H:%M')
+    return ''
+
+
+def channel_runtime_stats(task, state):
+    """单频道运行态：状态徽章文本/样式 + 窗口信息 + 分片统计（供 index.html）"""
+    st = {
+        'badge': '待命', 'badge_cls': 'secondary',
+        'detail': '', 'win': task.get('recordWindows', ''),
+        'seg': 0, 'cap': 0, 'size': '0 KB', 'latest': '-',
+    }
+    if not state:
+        st['badge'] = '未初始化'
+        return st
+    seg, size, latest = db_channel_stats(state.channel)
+    with state.lock:
+        seg = len(state.ids)
+    st['seg'] = seg
+    st['cap'] = state.max_segments()
+    st['size'] = fmt_size(size)
+    st['latest'] = datetime.fromtimestamp(latest).strftime('%H:%M:%S') if latest > 0 else '-'
+
+    in_win, remaining = window_state(state.windows)
+    proc, elapsed = find_m3u8dl_process(state.channel)
+    if proc:
+        st['badge'], st['badge_cls'] = '录制中', 'success'
+        if state.proc_limit > 0 and state.proc_started > 0:
+            end_ts = state.proc_started + state.proc_limit
+            st['detail'] = f'{datetime.fromtimestamp(end_ts).strftime("%H:%M")} 优雅退出'
+        elif state.windows:
+            st['detail'] = f'{window_end_text(state.windows) or "?"} 窗口结束'
+    elif in_win:
+        if state.fail_count > 0:
+            st['badge'] = f'退避重试×{state.fail_count}'
+            st['badge_cls'] = 'warning'
+            st['detail'] = f'源故障，最多等 {BACKOFF_MAX_SEC}s 后重试'
+        else:
+            st['badge'], st['badge_cls'] = '起录中', 'warning'
+    else:
+        st['badge'], st['badge_cls'] = '窗口外', 'secondary'
+        nxt = next_window_text(state.windows)
+        if nxt:
+            st['detail'] = f'下次窗口 {nxt}'
+    return st
+
+
+def drive_free_info(path):
+    """盘符 + 剩余百分比 + 真实剩余空间（缓存可能在 Z 盘 ramdisk、HDD 在 I 盘，需分盘显示）"""
+    try:
+        du = shutil.disk_usage(path)
+        drive = os.path.splitdrive(os.path.abspath(path))[0] or '?'
+        return {'drive': drive, 'pct': f'{100.0 * du.free / du.total:.1f}%', 'free': fmt_size(du.free)}
+    except Exception:
+        return None
+
+
+def global_runtime_stats():
+    """全局状态条：运行时长 / HDD 占用 / ramdisk 占用 / 分盘剩余空间"""
+    total_size, total_cnt = 0, 0
+    try:
+        with db_lock:
+            row = db_conn.execute('SELECT COUNT(*), COALESCE(SUM(size),0) FROM segments').fetchone()
+        total_cnt, total_size = int(row[0]), int(row[1])
+    except Exception:
+        pass
+    rd_size = 0
+    for root, _, files in os.walk(RAMDISK_ROOT):
+        for f in files:
+            try:
+                rd_size += os.path.getsize(os.path.join(root, f))
+            except Exception:
+                pass
+    # 分盘显示：HDD 盘必显；ramdisk 在另一块盘则加显一张卡
+    disks = []
+    hdd_info = drive_free_info(HDD_ROOT)
+    if hdd_info:
+        disks.append({'label': f'HDD 盘 {hdd_info["drive"]}', 'text': f'{hdd_info["pct"]} · 剩 {hdd_info["free"]}'})
+    rd_drive = os.path.splitdrive(os.path.abspath(RAMDISK_ROOT))[0]
+    hdd_drive = os.path.splitdrive(os.path.abspath(HDD_ROOT))[0]
+    if rd_drive != hdd_drive:
+        rd_info = drive_free_info(RAMDISK_ROOT)
+        if rd_info:
+            disks.append({'label': f'ramdisk 盘 {rd_info["drive"]}', 'text': f'{rd_info["pct"]} · 剩 {rd_info["free"]}'})
+    # 磁盘紧张警示：HDD 空闲绝对 GB 低于触发线时界面红字提示
+    shrink_warn = ''
+    try:
+        if hdd_info:
+            usage = shutil.disk_usage(HDD_ROOT)
+            gb_val = usage.free / (1024 ** 3)
+            if gb_val < FREE_MIN_GB:
+                shrink_warn = (f'磁盘空间不足（空闲 {gb_val:.0f}GB < 保命线 {FREE_MIN_GB:.0f}GB），'
+                               f'兜底收缩会持续压缩缓存——4 小时保底让位于磁盘保命。')
+    except Exception:
+        pass
+    return {
+        'uptime': fmt_hms(time.time() - PROGRAM_START_TS),
+        'hdd': f'{fmt_size(total_size)} · {total_cnt} 片',
+        'ramdisk': fmt_size(rd_size),
+        'disks': disks,
+        'shrink_warn': shrink_warn,
+    }
+
+
+@app.route('/')
+def index():
+    url_port = request.host.split(':')[1] if ':' in request.host else '80'
+    tasks = load_tasks()
+    stats = {name: channel_runtime_stats(task, ts_task.get(name, {}).get('env'))
+             for name, task in tasks.items()}
+    glob = global_runtime_stats()
+    cfg = load_config(os.path.join(startup_directory, CONFIG_FILE))
+    return render_template('index.html', tasks=tasks, stats=stats, glob=glob,
+                           cfg=cfg, url_port=url_port)
+
+
+@app.route('/log')
+def log_page():
+    return render_template('log.html')
+
+
+@app.route('/log/data')
+def log_data():
+    with hls_log_lock:
+        lines = list(HLS_LOG)
+    return {'lines': list(reversed(lines))}  # 最新在上
+
+
+@app.route('/save_config', methods=['POST'])
+def save_config():
+    """界面写 latetv.json；运行中的程序仍用旧值，需手动重启生效"""
+    path = os.path.join(startup_directory, CONFIG_FILE)
+    editable = {
+        'PROXY_PORT': int, 'M3U8DL_EXE': str, 'M3U8DL_EXTRA_PARAM': str,
+        'RAMDISK_ROOT': str, 'HDD_DIR': str, 'SAVE_DIR': str,
+        'TRANSFER_INTERVAL': float, 'WATCH_INTERVAL': int, 'PLAY_BUFF_KEEP': int,
+        'THREAD_COUNT_DEFAULT': int, 'KEEP_HOURS_DEFAULT': float,
+        'FREE_MIN_GB': float, 'KILL_GRACE_SEC': int,
+        'SHRINK_RESERVE': int,
+        'MAX_RECORD_PROCS': int,
+        'TRANSFER_BATCH_HDD_MIN': int, 'TRANSFER_BATCH_AGE_SEC': int,
+        'STUCK_KILL_SEC': int, 'STUCK_KILL_MIN_ELAPSED': int,
+        'QUICK_FAIL_SEC': int, 'BACKOFF_BASE_SEC': int, 'BACKOFF_MAX_SEC': int,
+        'WRAP_CONFIRM_COUNT': int,
+    }
+    try:
+        cfg = load_config(path)
+    except Exception:
+        cfg = {}
+    changed = 0
+    for key, cast in editable.items():
+        v = request.form.get(key)
+        if v is None:
+            continue
+        v = v.strip()
+        if v == '':
+            continue
+        try:
+            cfg[key] = cast(v)
+            changed += 1
+        except (ValueError, TypeError):
+            return f'{key} 的值无效: {v}', 400
+    atomic_write_json(path, cfg)
+    flash(f'系统配置已保存（{changed} 项）。运行中的程序仍用旧值，需手动重启后生效。', 'success')
+    return redirect(url_for('index'))
+
+
+@app.route('/save_task', methods=['POST'])
+def save_task():
+    tasks = load_tasks()
+    name = request.form['name']
+    comment = request.form.get('comment', '')
+    url = request.form['url']
+    original_name = request.form.get('original_name')
+    editing = bool(original_name and original_name in tasks)
+    # 频道号留空：编辑时沿用原号；新建时从 100 起自动分配（跳过已占号与 hdd_cache 里已存在的历史目录）
+    channel_raw = request.form.get('channel', '').strip()
+    if channel_raw == '':
+        if editing:
+            channel = tasks[original_name]['channel']
+        else:
+            used = {t['channel'] for t in tasks.values()}
+            hdd_root = os.path.join(startup_directory, HDD_ROOT)
+            channel = 100
+            while channel in used or os.path.isdir(os.path.join(hdd_root, f'ch{channel}')):
+                channel += 1
+    else:
+        channel = int(channel_raw)
+    Proxy = request.form.get('Proxy', '')
+    TARGETDURATION = request.form.get('TARGETDURATION', 3)
+    if TARGETDURATION in (None, ''):
+        TARGETDURATION = 3
+    else:
+        TARGETDURATION = int(TARGETDURATION)
+
+    if not is_channel_unique(tasks, channel, name):
+        return "频道必须唯一。", 400
+    if original_name is None and name in tasks:
+        return f"{name} {tasks[name]['channel']} 已经存在。", 400
+    if original_name and original_name != name:
+        if original_name in tasks:
+            del tasks[original_name]
+
+    existing = tasks.get(original_name if original_name in tasks else name, {})
+    # v4 遗留死字段（tscount/interval/filterHours）在保存时顺带清除
+    # 注意：idLianxu 不是死字段——控制下发 m3u8 是否在断档处打 DISCONTINUITY
+    for k in ('tscount', 'interval', 'filterHours'):
+        existing.pop(k, None)
+    tasks[name] = {
+        **existing,
+        'name': name,
+        'comment': comment,
+        'url': url,
+        'channel': channel,
+        'Proxy': Proxy,
+        'TARGETDURATION': TARGETDURATION,
+        'idLianxu': request.form.get('idLianxu', 'yes'),
+        'enabled': request.form.get('enabled') == 'on',   # 启用开关：停用=不预录、存量仍可点播
+    }
+    # 表单里带了新字段则更新（recordWindows 为空时不覆盖，避免误清空）
+    for key, cast in (('recordWindows', str), ('keepHours', float), ('threadCount', int)):
+        v = request.form.get(key)
+        if v not in (None, ''):
+            tasks[name][key] = cast(v)
+
+    save_tasks(tasks)
+    start_all_monitoring()
+    return redirect(url_for('index'))
+
+
+@app.route('/delete_task/<path:name>')
+def delete_task(name):
+    tasks = load_tasks()
+    if name in tasks:
+        stop_monitoring(name)
+        del tasks[name]
+        save_tasks(tasks)
+    start_all_monitoring()
+    return redirect(url_for('index'))
+
+
+@app.route('/delete_task_ts_files/<path:name>')
+def delete_task_ts_files(name):
+    tasks = load_tasks()
+    if name in tasks:
+        channel = tasks[name]['channel']
+        state = get_channel_state(channel)
+        if state:
+            with state.lock:
+                state.ids = []
+                state.fn = {}
+                state.epoch_cap = 0
+                db_meta_del(f'epoch_cap:{channel}')
+                state.reset_playback()
+        db_delete_channel(channel)
+        for d in (os.path.join(HDD_ROOT, f'ch{channel}'),
+                  getattr(state, 'wrap_quarantine_dir', None) or os.path.join(HDD_ROOT, f'quarantine_ch{channel}'),
+                  state.ramdisk_base if state else os.path.join(RAMDISK_ROOT, f'fhws_{channel}_')):
+            try:
+                shutil.rmtree(d)
+            except Exception as e:
+                print(f'shutil.rmtree Error: {e}')
+
+
+    start_all_monitoring()
+    return redirect(url_for('index'))
+
+
+@app.route('/restart')
+def restart():
+    _kill_all_recorders()   # 先结束录制进程，避免 taskkill 自己后留下孤儿下载器继续录
+    pid = os.getpid()
+    exe_name = os.path.basename(sys.argv[0])
+    exe_path = os.path.join(startup_directory, exe_name)
+    bat_content = f"""
+cd /d "%~dp0"
+taskkill /F /PID {pid}
+timeout /t 8
+cd "{startup_directory}"
+start /B "" "{exe_path}"
+ del "%~f0"
+"""
+    print('startup_directory', startup_directory)
+    print("sys.argv[0]", sys.argv[0])
+    with open('restart_flask.bat', 'w') as bat_file:
+        bat_file.write(bat_content)
+    subprocess.Popen(['restart_flask.bat'], shell=True)
+    return "重启中..."
+
+
+# ================= 播放服务 =================
+
+class RegexConverter(BaseConverter):
+    def __init__(self, url_map, *items):
+        super(RegexConverter, self).__init__(url_map)
+        self.regex = items[0]
+
+
+app.url_map.converters['regex'] = RegexConverter
+
+
+def m3u8_response(content):
+    return Response(content, content_type='application/vnd.apple.mpegurl',
+                    headers={'Access-Control-Allow-Origin': '*'})
+
+
+@app.route('/<int:channel>/m3u8')
+@timing_decorator('')
+def generate_m3u8(channel):
+    state = get_channel_state(channel)
+    if not state:
+        return f"频道 {channel} 未找到。", 404
+    state.reqStamp = time.time()
+    TD = state.TARGETDURATION
+    header_only = f'#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{TD}\n'
+
+    with state.lock:
+        if not state.ids:
+            state.m3u8_content = header_only
+            hls_log_write(f'ch{channel} m3u8 请求：缓存为空',
+                          key=f'empty{channel}', min_interval=30)
+            return m3u8_response(header_only)
+        now = time.time()
+
+        # 播放锚点定位：锚点失效（首次开播/被清理/回绕重置）→ 从最旧分片开播
+        anchor_ok = False
+        if state.anchor_seq:
+            i = bisect.bisect_left(state.ids, state.anchor_seq)
+            if i < len(state.ids) and state.ids[i] == state.anchor_seq:
+                anchor_ok = True
+        if not anchor_ok:
+            sidx = 0
+        else:
+            raw_delta = int((now - state.anchor_stamp) // TD) if state.anchor_stamp else 0
+            if raw_delta < 1:
+                # 一个分片还没播完又发起的请求 → 直接返回上次内容
+                return m3u8_response(state.m3u8_content or header_only)
+            sidx = i + min(raw_delta, TS_NUM_PER_REQUEST)
+
+        if sidx >= len(state.ids):
+            # 追上录制边缘（或录制已停止播完）：画面停住，不触发重录
+            hls_log_write(f'ch{channel} m3u8 请求：追上录制边缘，画面停住（播放头={state.playhead_seq}）',
+                          key=f'edge{channel}', min_interval=30)
+            return m3u8_response(state.m3u8_content or header_only)
+
+        serve = state.ids[sidx:sidx + TS_NUM_PER_REQUEST]
+        tmpList = ['#EXTM3U', '#EXT-X-VERSION:3',
+                   f'#EXT-X-TARGETDURATION:{TD}',
+                   f'#EXT-X-MEDIA-SEQUENCE:{serve[0]}']
+        extinf = TD - 0.5
+        disc_n = 0
+        for k, fid in enumerate(serve):
+            tmpList.append(f'#EXTINF:{extinf:.6f},')
+            tmpList.append(state.fn[fid])
+            if state.id_lianxu and k < len(serve) - 1 and serve[k + 1] != fid + 1:
+                # 序号命名源：永久缺号（下载失败/录制重启间隙）跳变处插 DISCONTINUITY
+                # 时间戳命名源（id_lianxu=False）跳过检查，不打标签
+                tmpList.append('#EXT-X-DISCONTINUITY')
+                disc_n += 1
+                hls_log_write(f'ch{channel} 序号跳变 {fid}->{serve[k + 1]}，插 DISCONTINUITY')
+
+        state.anchor_seq = serve[0]
+        state.anchor_stamp = now
+        state.playhead_seq = serve[-1]
+        state.m3u8_content = '\n'.join(tmpList)
+        content = state.m3u8_content
+        n_serve = len(state.ids) - sidx - len(serve)  # serve 之后还剩的量
+
+    hls_log_write(f'ch{channel} m3u8 下发 [{serve[0]}..{serve[-1]}] '
+                  f'断档标签={disc_n} 存量={len(state.ids)} 边缘余量={n_serve}')
+    print(f'{state.name} ch{channel} 下发 {len(serve)} 片 [{serve[0]}..{serve[-1]}] '
+          f'存量 {len(state.ids)} 播放头={state.playhead_seq}')
+    return m3u8_response(content)
+
+
+@app.route('/<int:channel>/<regex(".*\\.ts"):filename>')
+@timing_decorator('')
+def proxy(channel, filename):
+    state = get_channel_state(channel)
+    if not state:
+        return f"频道 {channel} 未找到。", 404
+    state.reqStamp = time.time()
+    if not re.fullmatch(r'\d+\.ts', filename):
+        return '非法文件名', 400
+    # HDD 扁平目录：频道根目录 + 文件名直接拼（路径 = 固定规则，无目录查找）
+    path = os.path.join(state.hdd_dir, filename)
+    if os.path.isfile(path):
+        resp = send_from_directory(state.hdd_dir, filename)
+    else:
+        # ramdisk 兜底（搬运延迟窗口内可能还没落 HDD）
+        wdir = state.watch_dir()
+        if os.path.isfile(os.path.join(wdir, filename)):
+            resp = send_from_directory(wdir, filename)
+        else:
+            # 索引即时修正：索引说有、磁盘没有 → 删该索引行
+            db_delete(channel, [filename])
+            hls_log_write(f'ch{channel} ts 404 {filename}（索引已即时修正）')
+            return '分片不存在', 404
+    resp.headers['Content-Type'] = 'video/MP2T'
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    return resp
+
+
+@app.route('/<int:channel>/stats')
+def stats(channel):
+    state = get_channel_state(channel)
+    if not state:
+        return f"频道 {channel} 未找到。", 404
+    in_win, remaining = window_state(state.windows)
+    proc, elapsed = find_m3u8dl_process(state.channel)
+    lines = [
+        f'频道: {state.name} (ch{state.channel})',
+        f'预录窗口: {state.recordWindows or "(未配置)"}  当前{"在窗口内" if in_win else "不在窗口内"}  剩余 {remaining:.0f}s',
+        f'录制进程: {"运行中 %.0fs" % elapsed if proc else "未运行"}',
+        f'HDD 分片: {len(state.ids)} / 上限 {state.max_segments()} (keepHours={state.keep_hours}h, TD={state.TARGETDURATION}s)',
+        f'HDD 目录: {state.hdd_dir}',
+        f'ramdisk 中转: {state.watch_dir()}',
+        f'播放头(最后已下发 seq): {state.playhead_seq}',
+        f'最后点播: {datetime.fromtimestamp(state.reqStamp).strftime("%H:%M:%S") if state.reqStamp else "无"}  点播中: {"是" if state.watched() else "否"}',
+    ]
+    return '\n'.join(lines)
+
+
+# ================= 其它工具与入口 =================
+
+def get_external_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("1.1.1.1", 80))
+        return s.getsockname()[0]
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def kill_process_by_name(process_name):
+    for proc in psutil.process_iter(['name']):
+        if proc.info['name'] == process_name:
+            proc.kill()
+            print(f'进程 {process_name} 已被结束。')
+
+
+def get_best_stream_url(m3u8_url, proxy):
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    response = requests.get(m3u8_url, verify=False, timeout=8.0, proxies=proxies)
+    lines = response.text.splitlines()
+    best_bandwidth = 0
+    best_url = ""
+    bandwidth = None
+    for line in lines:
+        if line.startswith("#EXT-X-STREAM-INF"):
+            attributes = line.split(",")
+            bandwidth = int([attr.split("=")[1] for attr in attributes if "BANDWIDTH" in attr][0])
+        elif line and bandwidth and not line.startswith("#"):
+            full_url = urljoin(m3u8_url, line)
+            if bandwidth > best_bandwidth:
+                best_bandwidth = bandwidth
+                best_url = full_url
+    return best_url if best_url else m3u8_url
+
+
+_exiting = False            # 优雅退出流程进行中（再按一次 Ctrl+C → 立即强杀）
+
+
+def signal_handler(sig, frame):
+    global exit_flag, _exiting
+    if _exiting:
+        print('\n强制终止！', flush=True)
+        os._exit(1)         # 第二次 Ctrl+C：瞬间退出，不再做任何善后
+    _exiting = True
+    exit_flag = True
+    print('\n正在退出：结束录制进程、搬运收尾中…请勿重复按（再按一次立即强制终止）', ymd(), flush=True)
+    try:
+        n = _kill_all_recorders()   # 杀掉全部录制进程，不留孤儿
+        if n:
+            print(f'已结束 {n} 个录制进程', ymd(), flush=True)
+    except Exception:
+        pass
+    # 给搬运线程留一轮收尾时间：把 ramdisk 里就绪的分片搬进 HDD（搬运轮询默认 2.5s）
+    try:
+        time.sleep(min(TRANSFER_INTERVAL * 2, 5))
+    except Exception:
+        time.sleep(3)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGINT, signal_handler)
+
+# ---- 关闭控制台窗口/注销/关机：Windows 只给约 5 秒善后，只做最要紧的事 ----
+import ctypes
+from ctypes import wintypes
+
+_handler_ref = None         # 防 GC：ctypes 回调必须保持引用，否则被回收后触发崩溃
+
+
+def _console_close_handler(event_type):
+    try:
+        _kill_all_recorders()
+    except Exception:
+        pass
+    return False            # False = 交还 Windows 继续默认终止流程
+
+
+if os.name == 'nt':
+    _handler_ref = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(_console_close_handler)
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(_handler_ref, True)
+
+
+if __name__ == '__main__':
+    print("启动目录:", startup_directory)
+
+    # 单实例保护：Windows 下 Flask/SO_REUSEADDR 允许双绑同一端口，
+    # 双实例会并行写 tasks.json 互相覆盖（配置损坏帮凶之一），起服务前先探活
+    config_file_path = os.path.join(startup_directory, CONFIG_FILE)
+    if not os.path.exists(config_file_path):
+        print(f"The {config_file_path} file does not exist.")
+        sys.exit(0)
+    _pre_cfg = _load_json_with_bak(config_file_path)
+    _pre_port = _pre_cfg.get('PROXY_PORT', 8000)
+    import socket as _socket
+    _probe = _socket.socket()
+    _probe.settimeout(1.5)
+    try:
+        _probe.connect(('127.0.0.1', _pre_port))
+        _probe.close()
+        print(f'!!! 端口 {_pre_port} 已有 LateTV 在运行，本实例拒绝启动（防止双实例并行写配置）。'
+              f'如确需重启，请用网页"重启程序"按钮或结束旧进程。')
+        sys.exit(1)
+    except OSError:
+        pass
+    finally:
+        _probe.close()
+
+    config = load_config(config_file_path)
+
+    PROXY_PORT = config.get('PROXY_PORT', 8000)
+    M3U8DL_EXE = config.get('M3U8DL_EXE', 'N_m3u8DL-RE.exe')
+    M3U8DL_PROCESS_TIMEOUT = config.get('M3U8DL_PROCESS_TIMEOUT', 650)
+    DOWNLOAD_FORCE = config.get('DOWNLOAD_FORCE', False)      # 旧字段，兼容保留（不使用）
+    M3U8DL_EXTRA_PARAM = config.get('M3U8DL_EXTRA_PARAM', '')
+    TARGETDURATION_DECSEC = config.get('TARGETDURATION_DECSEC', 0)  # 预留，不使用
+    RAMDISK_ROOT = prog_path(config.get('RAMDISK_ROOT', 'fhwstemp'))
+    HDD_ROOT = prog_path(config.get('HDD_DIR', 'hdd_cache'))
+    SAVE_DIR = prog_path(config.get('SAVE_DIR', 'fhwszw'))   # 下载器 save-dir（成品目录）
+    TRANSFER_INTERVAL = float(config.get('TRANSFER_INTERVAL', 2.5))
+    TRANSFER_WARN_MB = float(config.get('TRANSFER_WARN_MB', 300))
+    TRANSFER_CRITICAL_MB = float(config.get('TRANSFER_CRITICAL_MB', 800))
+    WATCH_INTERVAL = int(config.get('WATCH_INTERVAL', 120))
+    PLAY_BUFF_KEEP = int(config.get('PLAY_BUFF_KEEP', 10))
+    THREAD_COUNT_DEFAULT = int(config.get('THREAD_COUNT_DEFAULT', 4))
+    KEEP_HOURS_DEFAULT = float(config.get('KEEP_HOURS_DEFAULT', 4))
+    FREE_MIN_GB = float(config.get('FREE_MIN_GB', 50))
+    MAX_RECORD_PROCS = int(config.get('MAX_RECORD_PROCS', 6))
+    TRANSFER_BATCH_HDD_MIN = int(config.get('TRANSFER_BATCH_HDD_MIN', 100))
+    TRANSFER_BATCH_AGE_SEC = int(config.get('TRANSFER_BATCH_AGE_SEC', 180))
+    SHRINK_RESERVE = int(config.get('SHRINK_RESERVE', 60))
+    KILL_GRACE_SEC = int(config.get('KILL_GRACE_SEC', 90))
+    STUCK_KILL_SEC = int(config.get('STUCK_KILL_SEC', 40))
+    STUCK_KILL_MIN_ELAPSED = int(config.get('STUCK_KILL_MIN_ELAPSED', 90))
+    QUICK_FAIL_SEC = int(config.get('QUICK_FAIL_SEC', 60))
+    BACKOFF_BASE_SEC = int(config.get('BACKOFF_BASE_SEC', 15))
+    BACKOFF_MAX_SEC = int(config.get('BACKOFF_MAX_SEC', 300))
+    WRAP_CONFIRM_COUNT = int(config.get('WRAP_CONFIRM_COUNT', 200))
+
+    m3u8url = f"http://127.0.0.1:{PROXY_PORT}/[频道]/m3u8"
+    print("启动本地播放器vlc，打开:", m3u8url)
+    kill_process_by_name(M3U8DL_EXE)
+
+    threading.Timer(3, lambda: subprocess.Popen(
+        ['start', f"http://{get_external_ip()}:{PROXY_PORT}/"], shell=True) if os.name == 'nt' else None).start()
+
+    start_all_monitoring()  # 启动录制/搬运/清理/对账线程
+    app.run(host='0.0.0.0', port=PROXY_PORT, debug=False)

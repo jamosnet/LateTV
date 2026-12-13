@@ -1,0 +1,110 @@
+name: Build Windows Releases
+
+# 推送 v* 标签（如 v1.0）自动构建并发布 Release；也可在 Actions 页手动触发测试
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.tag }}
+    runs-on: windows-latest
+    permissions:
+      contents: write   # 允许创建 Release 并上传产物
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 32 位：Python 3.8.1 x86，Win7 可运行；下载器用 NT6.0(Vista/Win7) 兼容构建
+          - arch: x86
+            tag: win32
+            dlre_patterns: '*NT6.0-x86*,*x86*'
+            ffmpeg_platform: windows-32
+          # 64 位：同版本 Python x64
+          - arch: x64
+            tag: win64
+            dlre_patterns: '*NT6.0-x64*,*win-x64*'
+            ffmpeg_platform: windows-64
+    env:
+      DLRE_VERSION: v0.6.0-beta   # 锁定作者验证过的下载器版本
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.8.1'
+          architecture: ${{ matrix.arch }}
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install nuitka==1.9.7 zstandard ordered-set
+
+      # 与作者本机验证过的打包命令一致
+      - name: Build exe (Nuitka)
+        run: >
+          nuitka --mingw64 --standalone --show-progress
+          --nofollow-import-to=tk-inter
+          --include-module=certifi --include-package-data=certifi
+          --remove-output latetv.py
+
+      - name: Download N_m3u8DL-RE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patterns = "${{ matrix.dlre_patterns }}" -split ','
+          function Get-DlreAsset([string]$release) {
+            $rel = Invoke-RestMethod "https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/$release"
+            foreach ($p in $patterns) {
+              $a = $rel.assets | Where-Object { $_.name -like $p.Trim() } | Select-Object -First 1
+              if ($a) { return $a }
+            }
+            return $null
+          }
+          $asset = Get-DlreAsset "tags/${{ env.DLRE_VERSION }}"
+          if (-not $asset) { $asset = Get-DlreAsset 'latest' }
+          if (-not $asset) { throw "N_m3u8DL-RE 未找到匹配 ${{ matrix.dlre_patterns }} 的产物" }
+          Write-Host "下载: $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile dlre.zip
+          Expand-Archive dlre.zip -DestinationPath dlre_tool
+          Copy-Item dlre_tool\*\N_m3u8DL-RE.exe,dlre_tool\N_m3u8DL-RE.exe -Destination . -ErrorAction SilentlyContinue
+          if (-not (Test-Path N_m3u8DL-RE.exe)) { throw "解包后未找到 N_m3u8DL-RE.exe" }
+
+      - name: Download ffmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # ffbinaries 提供 win32/win64 双架构 ffmpeg（直播录制时 N_m3u8DL-RE 会调用它）
+          $meta = Invoke-RestMethod 'https://ffbinaries.com/api/v1/version/4.4.1'
+          $url = $meta.bin.'${{ matrix.ffmpeg_platform }}'.ffmpeg
+          Write-Host "下载: $url"
+          Invoke-WebRequest $url -OutFile ff.zip
+          Expand-Archive ff.zip -DestinationPath ff_tool
+          Copy-Item ff_tool\*\ffmpeg.exe,ff_tool\ffmpeg.exe -Destination . -ErrorAction SilentlyContinue
+          if (-not (Test-Path ffmpeg.exe)) { throw "解包后未找到 ffmpeg.exe" }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ github.ref_name }}' -replace '^v',''
+          $name = "LateTV-$ver-${{ matrix.tag }}"
+          New-Item -ItemType Directory -Path "pack/$name" -Force | Out-Null
+          Copy-Item latetv.exe,N_m3u8DL-RE.exe,ffmpeg.exe,latetv.json,tasks.example.json,README.md,LICENSE "pack/$name/"
+          Copy-Item templates,static -Destination "pack/$name" -Recurse
+          Compress-Archive -Path "pack/$name" -DestinationPath "$name.zip"
+          Write-Host "产物: $name.zip"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LateTV-${{ matrix.tag }}
+          path: LateTV-*.zip
+
+      - name: Publish to Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: LateTV-*.zip

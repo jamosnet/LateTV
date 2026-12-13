@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0f172a"/>
+      <stop offset="1" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="scr" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#16233b"/>
+    </linearGradient>
+    <linearGradient id="arrow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#67e8f9"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 圆角背景 -->
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="none" stroke="#334155" stroke-width="4"/>
+
+  <!-- 天线 -->
+  <line x1="256" y1="140" x2="176" y2="70" stroke="#94a3b8" stroke-width="14" stroke-linecap="round"/>
+  <line x1="256" y1="140" x2="342" y2="62" stroke="#94a3b8" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="176" cy="70" r="13" fill="#e2e8f0"/>
+  <circle cx="342" cy="62" r="13" fill="#e2e8f0"/>
+
+  <!-- 电视机身 -->
+  <rect x="86" y="150" width="340" height="252" rx="34" fill="url(#body)" stroke="#78350f" stroke-width="8"/>
+
+  <!-- 屏幕 -->
+  <rect x="118" y="182" width="238" height="188" rx="20" fill="url(#scr)" stroke="#78350f" stroke-width="6"/>
+
+  <!-- 倒带双箭头（回看） -->
+  <polygon points="256,228 256,324 188,276" fill="url(#arrow)"/>
+  <polygon points="330,228 330,324 262,276" fill="url(#arrow)"/>
+
+  <!-- LIVE 灯：直播还在走，但已经被你"留下来"了 -->
+  <circle cx="392" cy="208" r="17" fill="#ef4444" stroke="#7f1d1d" stroke-width="4"/>
+  <circle cx="392" cy="208" r="8" fill="#fecaca"/>
+  <circle cx="392" cy="252" r="17" fill="#475569" stroke="#1e293b" stroke-width="4"/>
+
+  <!-- 旋钮 -->
+  <circle cx="390" cy="298" r="15" fill="#b45309" stroke="#78350f" stroke-width="4"/>
+  <circle cx="390" cy="342" r="15" fill="#b45309" stroke="#78350f" stroke-width="4"/>
+  <line x1="390" y1="287" x2="390" y2="298" stroke="#fde68a" stroke-width="4" stroke-linecap="round"/>
+  <line x1="390" y1="331" x2="396" y2="342" stroke="#fde68a" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- 电视脚 -->
+  <rect x="130" y="402" width="44" height="34" rx="10" fill="#78350f"/>
+  <rect x="338" y="402" width="44" height="34" rx="10" fill="#78350f"/>
+
+  <!-- 项目名 -->
+  <text x="256" y="492" text-anchor="middle" font-family="Arial, sans-serif" font-weight="bold" font-size="66" letter-spacing="2">Late<tspan fill="#22d3ee">TV</tspan></text>
+</svg>

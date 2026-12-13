@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+    <title>LateTV{{url_port}} — 直播晚点看</title>
+    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='logo.svg') }}">
+    <link href="{{ url_for('static', filename='bootstrap.min.css') }}" rel="stylesheet">
+    <style>
+        .stat-card { background: var(--bs-tertiary-bg); border-radius: .5rem; padding: .65rem .9rem; }
+        .stat-label { font-size: .78rem; color: var(--bs-secondary-color); }
+        .stat-value { font-size: 1.15rem; font-weight: 500; }
+        .ch-row { border-bottom: .5px solid var(--bs-border-color); padding: .8rem .25rem; }
+        .ch-row:last-child { border-bottom: none; }
+        .play-url { font-size: .8rem; color: var(--bs-secondary-color); cursor: pointer; }
+        .form-label-sm { font-size: .85rem; }
+        .modal-body .row { align-items: center; }
+        .copy-toast {
+            position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+            background: #198754; color: #fff; padding: 7px 18px; border-radius: 4px;
+            font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .25s; z-index: 2000;
+        }
+        .copy-toast.show { opacity: 1; }
+    </style>
+</head>
+<body>
+<div class="container py-3">
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for cat, msg in messages %}
+        <div class="alert alert-{{ 'success' if cat == 'success' else 'warning' }} py-2">{{ msg }}</div>
+        {% endfor %}
+    {% endwith %}
+
+    <!-- 顶栏 -->
+    <div class="d-flex align-items-center justify-content-between mb-3">
+        <h4 class="mb-0 d-flex align-items-center gap-2">
+            <img src="{{ url_for('static', filename='logo.svg') }}" alt="LateTV" style="height: 34px; width: 34px; border-radius: 8px;">
+            LateTV <small class="text-muted fs-6 fw-normal">直播晚点看</small>
+        </h4>
+        <div class="d-flex gap-2">
+            <button class="btn btn-outline-secondary btn-sm" onclick="window.location.reload();">刷新</button>
+            <a class="btn btn-outline-secondary btn-sm" href="/log" target="_blank">播放日志</a>
+            <button class="btn btn-outline-secondary btn-sm" id="restart-button">重启程序</button>
+            <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#addModal">+ 添加频道</button>
+        </div>
+    </div>
+
+    <!-- 状态条 -->
+    <div class="row g-2 mb-3">
+        <div class="col-6 col-md-3">
+            <div class="stat-card">
+                <div class="stat-label">运行状态</div>
+                <div class="stat-value text-success">运行 {{ glob.uptime }}</div>
+            </div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="stat-card">
+                <div class="stat-label">HDD 缓存占用</div>
+                <div class="stat-value">{{ glob.hdd }}</div>
+            </div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="stat-card">
+                <div class="stat-label">ramdisk 中转</div>
+                <div class="stat-value">{{ glob.ramdisk }}</div>
+            </div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="stat-card">
+                <div class="stat-label">缓存盘剩余</div>
+                {% for d in glob.disks %}
+                <div class="stat-value {{ 'text-danger' if glob.shrink_warn }}" style="font-size: .95rem;">{{ d.label }}：{{ d.text }}</div>
+                {% endfor %}
+                {% if not glob.disks %}<div class="stat-value">-</div>{% endif %}
+                {% if glob.shrink_warn %}<div class="text-danger" style="font-size: .72rem;">{{ glob.shrink_warn }}</div>{% endif %}
+            </div>
+        </div>
+    </div>
+
+    <!-- 频道列表 -->
+    <div class="card mb-4">
+        <div class="card-body py-1">
+        {% for key, task in tasks.items() %}
+        {% set st = stats[key] %}
+        {% set task_enabled = task.get('enabled', True) %}
+            <div class="ch-row row align-items-center g-2 {% if not task_enabled %}opacity-50{% endif %}">
+                <div class="col-md-3 col-6">
+                    <div>{{ task.name }} <span class="text-muted small">ch{{ task.channel }}</span>
+                        {% if not task_enabled %}<span class="badge bg-secondary">已停用</span>{% endif %}</div>
+                    <div class="text-muted small">保留 {{ task.get('keepHours', 4) }}h · 线程 {{ task.get('threadCount', 4) }}</div>
+                </div>
+                <div class="col-md-3 col-6">
+                    <div>
+                        {% if not task_enabled %}<span class="text-muted">不预录（存量可点播）</span>
+                        {% elif task.get('recordWindows') %}{{ task.recordWindows }}
+                        {% else %}<span class="text-muted">未配置窗口</span>{% endif %}
+                        <span class="badge bg-{{ st.badge_cls }} {% if st.badge_cls == 'warning' %}text-dark{% endif %} ms-1">{{ st.badge }}</span>
+                    </div>
+                    {% if st.detail %}<div class="text-muted small">{{ st.detail }}</div>{% endif %}
+                </div>
+                <div class="col-md-3 col-6">
+                    <div class="small">{{ st.seg }} 片 · {{ st.size }}</div>
+                    <div class="text-muted small">最新片 {{ st.latest }}</div>
+                </div>
+                <div class="col-md-3 col-6">
+                    <input type="text" class="form-control form-control-sm play-url w-100"
+                           value="http://{{ request.host }}/{{ task.channel }}/m3u8" readonly onclick="copyUrl(this)">
+                    <div class="d-flex gap-1 mt-1 justify-content-md-end flex-wrap">
+                        <button class="btn btn-outline-secondary btn-sm" data-bs-toggle="modal" data-bs-target="#editModal{{ key|url_encode }}">编辑</button>
+                        <button class="btn btn-success btn-sm" onclick="playChannel({{ task.channel }}, '{{ task.name }}')">▶ 试播</button>
+                        <a href="/delete_task_ts_files/{{ key|urlencode }}" class="btn btn-outline-danger btn-sm"
+                           onclick="return confirm('确认清空 {{ task.name }} 的全部缓存分片吗？');">清缓存</a>
+                        <a href="/delete_task/{{ key|urlencode }}" class="btn btn-outline-danger btn-sm"
+                           onclick="return confirm('确认删除任务 {{ task.name }} 吗？');">删除</a>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 编辑弹窗 -->
+            <div class="modal fade" id="editModal{{ key|url_encode }}" tabindex="-1" aria-hidden="true">
+                <div class="modal-dialog modal-lg">
+                    <div class="modal-content">
+                        <form action="/save_task" method="post">
+                            <div class="modal-header py-2">
+                                <h6 class="modal-title">编辑频道：{{ task.name }}（ch{{ task.channel }}）</h6>
+                                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                            </div>
+                            <div class="modal-body">
+                                <input type="hidden" name="original_name" value="{{ key }}">
+                                <div class="row mb-2">
+                                    <label class="col-sm-2 col-form-label form-label-sm">任务名称</label>
+                                    <div class="col-sm-10"><input type="text" class="form-control form-control-sm" name="name" value="{{ task.name }}" required></div>
+                                </div>
+                                <div class="row mb-2">
+                                    <label class="col-sm-2 col-form-label form-label-sm">直播源 URL</label>
+                                    <div class="col-sm-10"><input type="url" class="form-control form-control-sm" name="url" value="{{ task.url }}" required></div>
+                                </div>
+                                <div class="row mb-2">
+                                    <label class="col-sm-2 col-form-label form-label-sm">频道号</label>
+                                    <div class="col-sm-4"><input type="number" class="form-control form-control-sm" name="channel" value="{{ task.channel }}" required></div>
+                                    <label class="col-sm-2 col-form-label form-label-sm">使用代理</label>
+                                    <div class="col-sm-4"><input type="text" class="form-control form-control-sm" name="Proxy" value="{{ task.Proxy }}" placeholder="socks5://192.168.0.1:1080，可空"></div>
+                                </div>
+                                <div class="row mb-2">
+                                    <label class="col-sm-2 col-form-label form-label-sm">预录窗口</label>
+                                    <div class="col-sm-10">
+                                        <input type="text" class="form-control form-control-sm" name="recordWindows" value="{{ task.get('recordWindows','') }}" placeholder="录制时间段，如: 6:15-7:10, 12:00-12:40, 18:00-19:05（支持跨零点）">
+                                        <div class="form-text">窗口内常驻预录；留空表示沿用原值。新任务留空则不会录制</div>
+                                    </div>
+                                </div>
+                                <div class="row mb-2 align-items-center">
+                                    <label class="col-sm-2 col-form-label form-label-sm">启用</label>
+                                    <div class="col-sm-4 form-check form-switch ms-2">
+                                        <input class="form-check-input" type="checkbox" role="switch" name="enabled" {% if task.get('enabled', True) %}checked{% endif %}>
+                                        <label class="form-check-label form-label-sm text-muted">停用 = 不预录，存量缓存仍可点播</label>
+                                    </div>
+                                </div>
+                                <div class="row mb-2">
+                                    <label class="col-sm-2 col-form-label form-label-sm">保留时长(小时)</label>
+                                    <div class="col-sm-4"><input type="number" step="0.5" min="0.5" class="form-control form-control-sm" name="keepHours" value="{{ task.get('keepHours', 4) }}"></div>
+                                    <label class="col-sm-2 col-form-label form-label-sm">下载线程</label>
+                                    <div class="col-sm-4"><input type="number" min="1" max="16" class="form-control form-control-sm" name="threadCount" value="{{ task.get('threadCount', 4) }}"></div>
+                                    <div class="col-12 form-text">保留时长 = 大致保留最新 N 小时长度量的内容（按分片数折算上限，新片进来时从最旧删起）；停录/断网期间现有缓存不会被时间清掉，直到被新录制挤出</div>
+                                </div>
+                                <div class="row mb-2">
+                                    <label class="col-sm-2 col-form-label form-label-sm">备注</label>
+                                    <div class="col-sm-10"><textarea class="form-control form-control-sm" name="comment" rows="1">{{ task.comment }}</textarea></div>
+                                </div>
+                                <div class="accordion accordion-sm mt-2">
+                                    <div class="accordion-item">
+                                        <h2 class="accordion-header">
+                                            <button class="accordion-button collapsed py-1 fs-7" type="button" data-bs-toggle="collapse" data-bs-target="#adv{{ loop.index }}">高级选项</button>
+                                        </h2>
+                                        <div id="adv{{ loop.index }}" class="accordion-collapse collapse">
+                                            <div class="accordion-body py-2">
+                                                <div class="row">
+                                                    <label class="col-sm-3 col-form-label form-label-sm">TARGETDURATION</label>
+                                                    <div class="col-sm-4"><input type="number" min="1" class="form-control form-control-sm" name="TARGETDURATION" value="{{ task.TARGETDURATION }}"></div>
+                                                    <div class="form-text">单个分片目标时长(秒)，用于折算缓存上限与下发 m3u8 头，保持默认 3</div>
+                                                </div>
+                                                <div class="row mt-2">
+                                                    <label class="col-sm-3 col-form-label form-label-sm">分片 id 连续</label>
+                                                    <div class="col-sm-4">
+                                                        <select class="form-select form-select-sm" name="idLianxu">
+                                                            <option value="yes" {% if task.get('idLianxu','yes') == 'yes' %}selected{% endif %}>是（序号命名源）</option>
+                                                            <option value="no" {% if task.get('idLianxu') == 'no' %}selected{% endif %}>否（时间戳命名源）</option>
+                                                        </select>
+                                                    </div>
+                                                    <div class="form-text">源分片名每片 +1 递增（如 4759067.ts）选"是"：缓存序号断档处自动打 DISCONTINUITY，防 vlc 卡顿；时间戳命名（如 20261211223524.ts）选"否"：不打标签（+1 检查处处断档，打了反而播不了）</div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="modal-footer py-1">
+                                <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">取消</button>
+                                <button type="submit" class="btn btn-primary btn-sm">保存（保存后自动重载录制线程）</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            </div>
+        {% endfor %}
+        {% if not tasks %}
+        <div class="text-center py-4">
+            <div class="mb-2">还没有频道。点右上角<b>“添加频道”</b>，粘贴一个 m3u8 直播源地址即可开始预录。</div>
+            <div class="text-muted small mb-1">没有源？下面这些网站可以找到直播地址（点击直达）：</div>
+            <div class="small">
+                <a href="http://tonkiang.us/" target="_blank">tonkiang.us</a> ·
+                <a href="https://www.yibababa.com/vod/" target="_blank">yibababa.com</a> ·
+                <a href="https://github.com/iptv-org/iptv" target="_blank">iptv-org/iptv</a> ·
+                <a href="https://github.com/YanG-1989/m3u" target="_blank">YanG-1989/m3u</a> ·
+                <a href="https://github.com/joevess/IPTV" target="_blank">joevess/IPTV</a>
+                <div class="text-muted mt-1">均收集于互联网，随时可能失效，仅供参考</div>
+            </div>
+        </div>
+        {% endif %}
+        </div>
+    </div>
+
+    <!-- 添加频道弹窗 -->
+    <div class="modal fade" id="addModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <form action="/save_task" method="post">
+                    <div class="modal-header py-2">
+                        <h6 class="modal-title">添加频道</h6>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                    </div>
+                    <div class="modal-body">
+                        <div class="row mb-2">
+                            <label class="col-sm-2 col-form-label form-label-sm">任务名称</label>
+                            <div class="col-sm-10"><input type="text" class="form-control form-control-sm" name="name" required></div>
+                        </div>
+                        <div class="row mb-2">
+                            <label class="col-sm-2 col-form-label form-label-sm">直播源 URL</label>
+                            <div class="col-sm-10"><input type="url" class="form-control form-control-sm" name="url" required placeholder="m3u8 直播地址（带 txSecret/txTime 签名参数可直接粘贴）">
+                                <div class="form-text">没有源？去 <a href="http://tonkiang.us/" target="_blank">tonkiang.us</a> 搜频道名，或看首页底部“直播源哪里找”</div>
+                            </div>
+                        </div>
+                        <div class="row mb-2">
+                            <label class="col-sm-2 col-form-label form-label-sm">频道号</label>
+                            <div class="col-sm-4"><input type="number" class="form-control form-control-sm" name="channel" placeholder="留空自动分配（从 100 起）"></div>
+                            <label class="col-sm-2 col-form-label form-label-sm">使用代理</label>
+                            <div class="col-sm-4"><input type="text" class="form-control form-control-sm" name="Proxy" placeholder="socks5://192.168.0.1:1080，可空"></div>
+                        </div>
+                        <div class="row mb-2">
+                            <label class="col-sm-2 col-form-label form-label-sm">预录窗口</label>
+                            <div class="col-sm-10">
+                                <input type="text" class="form-control form-control-sm" name="recordWindows" value="07:00-07:30,11:40-12:20" placeholder="如: 6:15-7:10, 12:00-12:40（支持跨零点，如 23:30-0:40）">
+                                <div class="form-text">这是示例窗口，请按实际播出时间修改；支持多段与跨零点（如 23:30-0:40）。窗口内常驻预录、点播从最旧分片开播</div>
+                            </div>
+                        </div>
+                        <div class="row mb-2 align-items-center">
+                            <label class="col-sm-2 col-form-label form-label-sm">启用</label>
+                            <div class="col-sm-4 form-check form-switch ms-2">
+                                <input class="form-check-input" type="checkbox" role="switch" name="enabled" checked>
+                                <label class="form-check-label form-label-sm text-muted">停用 = 不预录，存量缓存仍可点播</label>
+                            </div>
+                        </div>
+                        <div class="row mb-2">
+                            <label class="col-sm-2 col-form-label form-label-sm">保留时长(小时)</label>
+                            <div class="col-sm-4"><input type="number" step="0.5" min="0.5" class="form-control form-control-sm" name="keepHours" value="{{ cfg.get('KEEP_HOURS_DEFAULT', 4) }}"></div>
+                            <label class="col-sm-2 col-form-label form-label-sm">下载线程</label>
+                            <div class="col-sm-4"><input type="number" min="1" max="16" class="form-control form-control-sm" name="threadCount" value="{{ cfg.get('THREAD_COUNT_DEFAULT', 4) }}"></div>
+                            <div class="col-12 form-text">保留时长 = 大致保留最新 N 小时长度量的内容（按分片数折算上限，新片进来时从最旧删起）</div>
+                        </div>
+                        <div class="row mb-2">
+                            <label class="col-sm-3 col-form-label form-label-sm">TARGETDURATION</label>
+                            <div class="col-sm-3"><input type="number" min="1" class="form-control form-control-sm" name="TARGETDURATION" value="3"></div>
+                            <label class="col-sm-3 col-form-label form-label-sm">分片 id 连续</label>
+                            <div class="col-sm-3">
+                                <select class="form-select form-select-sm" name="idLianxu">
+                                    <option value="yes">是（序号命名）</option>
+                                    <option value="no">否（时间戳命名）</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="form-text mb-2">分片名每片 +1（4759067.ts）选"是（序号命名）"；时间戳命名（1796274087.ts）选"否"</div>
+                        <div class="row mb-2">
+                            <label class="col-sm-2 col-form-label form-label-sm">备注</label>
+                            <div class="col-sm-10"><textarea class="form-control form-control-sm" name="comment" rows="1"></textarea></div>
+                        </div>
+                    </div>
+                    <div class="modal-footer py-1">
+                        <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">取消</button>
+                        <button type="submit" class="btn btn-primary btn-sm">添加</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- 直播源哪里找 -->
+    <details class="mb-4">
+        <summary class="mb-2 text-secondary">直播源哪里找？（收集于互联网，随时可能失效，仅供参考）</summary>
+        <div class="card">
+            <div class="card-body small">
+                <p class="mb-2 text-muted">点开下面任意一个网站，搜频道名（如“东方卫视”），拿到 <code>.m3u8</code> 结尾的地址，粘贴到“添加频道”的 URL 框即可。</p>
+                <table class="table table-sm mb-2">
+                    <tr><td style="width:35%"><a href="http://tonkiang.us/" target="_blank">tonkiang.us</a></td><td class="text-muted">IPTV 源搜索引擎，按频道名搜，最常用</td></tr>
+                    <tr><td><a href="https://www.yibababa.com/vod/" target="_blank">yibababa.com/vod</a></td><td class="text-muted">直播源聚合列表</td></tr>
+                    <tr><td><a href="https://github.com/iptv-org/iptv" target="_blank">github.com/iptv-org/iptv</a></td><td class="text-muted">全球 IPTV 频道大合集（按国家/语言分类）</td></tr>
+                    <tr><td><a href="https://github.com/YanG-1989/m3u" target="_blank">github.com/YanG-1989/m3u</a></td><td class="text-muted">中文频道 m3u 收集</td></tr>
+                    <tr><td><a href="https://github.com/joevess/IPTV" target="_blank">github.com/joevess/IPTV</a></td><td class="text-muted">中文 IPTV 直播源，定期更新</td></tr>
+                </table>
+                <div class="text-muted">提示：源有有效期，播不了就换一个；UDP 组播地址（<code>udp/</code> 开头）需要你所在网络支持 IPTV 才能录。</div>
+            </div>
+        </div>
+    </details>
+
+    <!-- 系统配置（latetv.json） -->
+    <details class="mb-4">
+        <summary class="mb-2 text-secondary">系统配置（latetv.json，保存后需手动重启生效）</summary>
+        <div class="card">
+            <div class="card-body">
+                <form action="/save_config" method="post">
+                    <div class="row g-2">
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm">HDD 缓存目录</label>
+                            <div class="col-sm-8"><input type="text" class="form-control form-control-sm" name="HDD_DIR" value="{{ cfg.get('HDD_DIR','hdd_cache') }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm">ramdisk 中转目录</label>
+                            <div class="col-sm-8"><input type="text" class="form-control form-control-sm" name="RAMDISK_ROOT" value="{{ cfg.get('RAMDISK_ROOT','fhwstemp') }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="下载器 N_m3u8DL-RE 启动时必须有这个目录（对应它的 --save-dir 参数），否则报错退出。实际发生的事：① ts 分片边下载边写进上面的 ramdisk 中转目录，由程序搬进 HDD 缓存目录，不会经过这里；② 每个预录窗口结束时，下载器把该窗口录的全部内容合并成一个大 mp4 文件放在这里；③ 本系统点播走的是逐个 ts 分片，不用这个 mp4，程序发现后自动删除它。所以这个目录永远保持为空。改名随意，只要别指向存放重要文件的目录">下载器输出目录</label>
+                            <div class="col-sm-8"><input type="text" class="form-control form-control-sm" name="SAVE_DIR" value="{{ cfg.get('SAVE_DIR','fhwszw') }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm">服务端口</label>
+                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="PROXY_PORT" value="{{ cfg.get('PROXY_PORT', 8000) }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm">搬运轮询(秒)</label>
+                            <div class="col-sm-8"><input type="number" step="0.1" class="form-control form-control-sm" name="TRANSFER_INTERVAL" value="{{ cfg.get('TRANSFER_INTERVAL', 2.5) }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm">无人观看判定(秒)</label>
+                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="WATCH_INTERVAL" value="{{ cfg.get('WATCH_INTERVAL', 120) }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="同一时刻最多允许几个 N_m3u8DL-RE 录制进程同时运行（按下载器 exe 路径统计真实进程数）。每个进程约占 60~120MB 内存：内存紧张的机器调小，性能强的机器调大。超过上限时，多出的频道本轮不起录、5 秒后再看——窗口时间过了就自动放弃，轮到时窗口还剩几分钟就只录几分钟">同时录制上限</label>
+                            <div class="col-sm-8"><input type="number" min="1" class="form-control form-control-sm" name="MAX_RECORD_PROCS" value="{{ cfg.get('MAX_RECORD_PROCS', 6) }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm">磁盘空闲下限(GB)</label>
+                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="FREE_MIN_GB" value="{{ cfg.get('FREE_MIN_GB', 50) }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="录制进程连续这么长时间没有任何新分片产出（既无文件被搬运、CPU 时间也不再增长）→ 判定卡死，强制杀掉重启录制。与“卡住判定最短运行”配合防误杀">卡住强杀(秒)</label>
+                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="STUCK_KILL_SEC" value="{{ cfg.get('STUCK_KILL_SEC', 40) }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm">默认保留时长(小时)</label>
+                            <div class="col-sm-8"><input type="number" step="0.5" class="form-control form-control-sm" name="KEEP_HOURS_DEFAULT" value="{{ cfg.get('KEEP_HOURS_DEFAULT', 4) }}"></div>
+                        </div>
+                        <div class="col-md-6 row align-items-center g-1">
+                            <label class="col-sm-4 col-form-label form-label-sm">默认下载线程</label>
+                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="THREAD_COUNT_DEFAULT" value="{{ cfg.get('THREAD_COUNT_DEFAULT', 4) }}"></div>
+                        </div>
+                    </div>
+
+                    <div class="accordion mt-2">
+                        <div class="accordion-item">
+                            <h2 class="accordion-header">
+                                <button class="accordion-button collapsed py-1 fs-7" type="button" data-bs-toggle="collapse" data-bs-target="#advSys">高级参数（不懂不要改）</button>
+                            </h2>
+                            <div id="advSys" class="accordion-collapse collapse">
+                                <div class="accordion-body">
+                                    <div class="row g-2">
+                                        <div class="col-md-6 row align-items-center g-1">
+                                            <label class="col-sm-4 col-form-label form-label-sm">下载器路径</label>
+                                            <div class="col-sm-8"><input type="text" class="form-control form-control-sm" name="M3U8DL_EXE" value="{{ cfg.get('M3U8DL_EXE','N_m3u8DL-RE.exe') }}"></div>
+                                        </div>
+                                        <div class="col-md-6 row align-items-center g-1">
+                                            <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="预录窗口结束后，允许录制进程自行退出的等待时间；超过这个宽限还不退（正常由下载器的 --live-record-limit 自行退出）才强制结束">强杀宽限(秒)</label>
+                                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="KILL_GRACE_SEC" value="{{ cfg.get('KILL_GRACE_SEC', 90) }}"></div>
+                                        </div>
+                                        <div class="col-md-6 row align-items-center g-1">
+                                            <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="录制进程运行不足此时间不做卡住判定——刚起录的几十秒产出不稳定，防止起录阶段误杀">卡住判定最短运行(秒)</label>
+                                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="STUCK_KILL_MIN_ELAPSED" value="{{ cfg.get('STUCK_KILL_MIN_ELAPSED', 90) }}"></div>
+                                        </div>
+                                        <div class="col-md-6 row align-items-center g-1">
+                                            <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="起录后不足此时间进程就退出 = 视为源站故障（快速失败），不立即重启，改走指数退避（见退避基数/上限），避免死源每几秒刷一次进程">快速失败判定(秒)</label>
+                                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="QUICK_FAIL_SEC" value="{{ cfg.get('QUICK_FAIL_SEC', 60) }}"></div>
+                                        </div>
+                                        <div class="col-md-6 row align-items-center g-1">
+                                            <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="连续快速失败第 n 次时，等待 基数×2^(n-1) 秒再重试。例：基数 15 → 第1次等15s、第2次30s、第3次60s…">退避基数(秒)</label>
+                                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="BACKOFF_BASE_SEC" value="{{ cfg.get('BACKOFF_BASE_SEC', 15) }}"></div>
+                                        </div>
+                                        <div class="col-md-6 row align-items-center g-1">
+                                            <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="指数退避的封顶值：连续失败次数再多，重试间隔也不超过这个秒数">退避上限(秒)</label>
+                                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="BACKOFF_MAX_SEC" value="{{ cfg.get('BACKOFF_MAX_SEC', 300) }}"></div>
+                                        </div>
+                                        <div class="col-12">
+                                            <label class="form-label form-label-sm">下载器附加参数</label>
+                                            <textarea class="form-control form-control-sm font-monospace" name="M3U8DL_EXTRA_PARAM" rows="2">{{ cfg.get('M3U8DL_EXTRA_PARAM','') }}</textarea>
+                                            <div class="form-text">不含 --thread-count 与 --live-record-limit（由代码按频道/窗口注入）</div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="d-flex align-items-center gap-2 mt-3">
+                        <button type="submit" class="btn btn-primary btn-sm">保存系统配置</button>
+                        <span class="text-muted small">写回 latetv.json；运行中的程序仍用旧值，重启后生效</span>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </details>
+
+    <footer class="text-center text-muted small py-3">
+        ver 2026-12-12 (v5 预录长缓存) · 播放地址点击即复制 · 试播在浏览器直接看缓存<br>
+        <a href="https://github.com/jamosnet/LateTV" target="_blank">GitHub: jamosnet/LateTV</a> · 遇到问题或想要新功能？<a href="https://github.com/jamosnet/LateTV/issues" target="_blank">去提 issue</a>
+    </footer>
+</div>
+<div id="copyToast" class="copy-toast">已复制播放地址</div>
+
+<!-- 试播弹窗 -->
+<div class="modal fade" id="playModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header py-2">
+                <h6 class="modal-title" id="playTitle">试播</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" onclick="stopPlay()"></button>
+            </div>
+            <div class="modal-body p-0">
+                <video id="videoPlayer" controls autoplay style="width: 100%; max-height: 70vh; background: #000;"></video>
+            </div>
+            <div class="modal-footer py-1">
+                <span class="text-muted small" id="playHint">从缓存最旧分片开播，与 VLC 播放共享同一播放头</span>
+                <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal" onclick="stopPlay()">关闭</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script src="{{ url_for('static', filename='hls.min.js') }}"></script>
+<script>
+    let currentHls = null;
+    const playModalEl = document.getElementById('playModal');
+
+    // 激活所有悬停提示（系统配置里鼠标放上有说明）
+    document.querySelectorAll('[data-bs-toggle="tooltip"]').forEach(el => new bootstrap.Tooltip(el));
+
+    function playChannel(channel, name) {
+        document.getElementById('playTitle').textContent = `试播：${name}（ch${channel}）`;
+        const video = document.getElementById('videoPlayer');
+        const src = `/${channel}/m3u8`;
+        stopPlay();
+        if (window.Hls && Hls.isSupported()) {
+            currentHls = new Hls({ liveDurationInfinity: true, maxBufferLength: 30 });
+            currentHls.loadSource(src);
+            currentHls.attachMedia(video);
+            currentHls.on(Hls.Events.ERROR, (_, data) => {
+                if (data.fatal) {
+                    document.getElementById('playHint').textContent =
+                        '播放出错：' + data.details + '（缓存可能为空，等录制产出后重试）';
+                }
+            });
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+            video.src = src;  // Safari 原生支持 HLS
+        } else {
+            document.getElementById('playHint').textContent = '浏览器不支持 HLS 播放';
+        }
+        new bootstrap.Modal(playModalEl).show();
+    }
+
+    function stopPlay() {
+        if (currentHls) { currentHls.destroy(); currentHls = null; }
+        const video = document.getElementById('videoPlayer');
+        video.pause(); video.removeAttribute('src'); video.load();
+    }
+
+    // 点遮罩/X 关闭时也停播
+    playModalEl.addEventListener('hidden.bs.modal', stopPlay);
+</script>
+
+<script>
+    function copyUrl(inp) {
+        inp.select();
+        const toast = document.getElementById('copyToast');
+        const done = () => {
+            toast.classList.add('show');
+            clearTimeout(toast._tm);
+            toast._tm = setTimeout(() => toast.classList.remove('show'), 1500);
+        };
+        if (navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(inp.value).then(done).catch(() => {
+                document.execCommand('copy'); done();
+            });
+        } else {
+            document.execCommand('copy'); done();
+        }
+    }
+    document.getElementById('restart-button').onclick = function () {
+        if (confirm("确定要重启程序吗？")) {
+            fetch('/restart')
+                .then(r => r.text())
+                .then(alert)
+                .catch(e => console.error('重启失败:', e));
+        }
+    };
+</script>
+<script src="{{ url_for('static', filename='jquery-3.6.0.min.js') }}"></script>
+<script src="{{ url_for('static', filename='bootstrap.bundle.min.js') }}"></script>
+</body>
+</html>

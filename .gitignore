@@ -1,0 +1,32 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# 运行时数据（每人不同，不入库）
+hdd_cache/
+fhwstemp/
+fhwszw/
+*.db
+hls.log
+Logs/
+
+# 用户私有配置（含自己的直播源地址）——含 .bak 备份
+tasks.json
+*.json.bak
+*.bak
+
+# 外部工具（用户按 README 自行下载）
+*.exe
+N_m3u8DL-RE*
+
+# AI 协作工作目录（本地开发过程记录，不公开）
+.workbuddy/
+
+# 旧版本归档与本地素材（历史踩坑，不公开）
+参考素材/
+
+# 打包产物
+dist/
+build/
+*.spec
