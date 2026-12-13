@@ -42,10 +42,10 @@ jobs:
           pip install -r requirements.txt
           pip install nuitka==1.9.7 zstandard ordered-set
 
-      # 与作者本机验证过的打包命令一致
+      # 与作者本机验证过的打包命令一致（--onefile 不可少，否则产出 .dist 目录而非单 exe）
       - name: Build exe (Nuitka)
         run: >
-          nuitka --mingw64 --standalone --show-progress
+          nuitka --mingw64 --standalone --onefile --show-progress
           --nofollow-import-to=tk-inter
           --include-module=certifi --include-package-data=certifi
           --remove-output latetv.py
@@ -76,14 +76,39 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # ffbinaries 提供 win32/win64 双架构 ffmpeg（直播录制时 N_m3u8DL-RE 会调用它）
-          $meta = Invoke-RestMethod 'https://ffbinaries.com/api/v1/version/4.4.1'
-          $url = $meta.bin.'${{ matrix.ffmpeg_platform }}'.ffmpeg
-          Write-Host "下载: $url"
-          Invoke-WebRequest $url -OutFile ff.zip
-          Expand-Archive ff.zip -DestinationPath ff_tool
-          Copy-Item ff_tool\*\ffmpeg.exe,ff_tool\ffmpeg.exe -Destination . -ErrorAction SilentlyContinue
-          if (-not (Test-Path ffmpeg.exe)) { throw "解包后未找到 ffmpeg.exe" }
+          $plat = '${{ matrix.ffmpeg_platform }}'
+          $done = $false
+          # 首选 ffbinaries（4.4.1 → latest 依次尝试）
+          foreach ($ver in '4.4.1', 'latest') {
+            try {
+              $meta = Invoke-RestMethod "https://ffbinaries.com/api/v1/version/$ver" -TimeoutSec 30
+              $url = $meta.bin.$plat.ffmpeg
+              if ($url) {
+                Write-Host "ffbinaries $ver -> $url"
+                Invoke-WebRequest $url -OutFile ff.zip -TimeoutSec 300
+                Expand-Archive ff.zip -DestinationPath ff_tool -Force
+                Copy-Item ff_tool\*\ffmpeg.exe,ff_tool\ffmpeg.exe -Destination . -ErrorAction SilentlyContinue
+                if (Test-Path ffmpeg.exe) { $done = $true; break }
+              }
+            } catch { Write-Host "ffbinaries $ver 失败: $($_.Exception.Message)" }
+          }
+          # 回退：eugeneware/ffmpeg-static（ia32=32 位 Windows，x64=64 位；gzip 单文件）
+          if (-not $done) {
+            $want = if ($plat -eq 'windows-32') { 'ffmpeg-win32-ia32.gz' } else { 'ffmpeg-win32-x64.gz' }
+            try {
+              $r = Invoke-RestMethod 'https://api.github.com/repos/eugeneware/ffmpeg-static/releases/latest' -TimeoutSec 30
+              $a = $r.assets | Where-Object { $_.name -eq $want } | Select-Object -First 1
+              if ($a) {
+                Write-Host "ffmpeg-static -> $($a.browser_download_url)"
+                Invoke-WebRequest $a.browser_download_url -OutFile ff.bin.gz -TimeoutSec 300
+                $in = [IO.File]::OpenRead('ff.bin.gz'); $out = [IO.File]::Create('ffmpeg.exe')
+                $g = New-Object IO.Compression.GzipStream($in, [IO.Compression.CompressionMode]::Decompress)
+                $g.CopyTo($out); $g.Dispose(); $out.Dispose(); $in.Dispose()
+                $done = $true
+              }
+            } catch { Write-Host "ffmpeg-static 失败: $($_.Exception.Message)" }
+          }
+          if (-not $done) { throw '所有 ffmpeg 来源都失败了' }
 
       - name: Package
         shell: pwsh
