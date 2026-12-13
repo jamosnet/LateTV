@@ -238,7 +238,9 @@
         const src = `/${CH}/vod.m3u8` + (fromId ? `?from=${fromId}` : '');
         if (window.Hls && Hls.isSupported()) {
             if (hls) hls.destroy();
-            hls = new Hls({ maxBufferLength: 30 });
+            // startPosition=0：录制中的频道清单是 EVENT 型（无 ENDLIST），hls.js 默认会跳到
+            // "直播边缘"（最新分片）开播——必须强制从清单第一片（即用户点击的片）开始
+            hls = new Hls({ maxBufferLength: 30, startPosition: 0 });
             hls.loadSource(src);
             hls.attachMedia(video);
             hls.on(Hls.Events.FRAG_CHANGED, (_, data) => {
