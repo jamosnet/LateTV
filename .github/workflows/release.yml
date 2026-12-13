@@ -109,20 +109,38 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $ver = '${{ github.ref_name }}' -replace '^v',''
-          $name = "LateTV-$ver-${{ matrix.tag }}"
-          # 防御式校验：缺哪个文件直接报名字，不再笼统 exit 1
-          foreach ($f in 'latetv.exe','N_m3u8DL-RE.exe','ffmpeg.exe','latetv.json','tasks.example.json','README.md','LICENSE') {
-            if (-not (Test-Path $f)) { throw "Package 缺少文件: $f" }
+          try {
+            $ErrorActionPreference = 'Stop'
+            $ver = '${{ github.ref_name }}' -replace '^v',''
+            $name = "LateTV-$ver-${{ matrix.tag }}"
+            Write-Host "包名: $name"
+            foreach ($f in 'latetv.exe','N_m3u8DL-RE.exe','ffmpeg.exe','latetv.json','tasks.example.json','README.md','LICENSE') {
+              if (-not (Test-Path $f)) { throw "缺少文件: $f" }
+            }
+            foreach ($d in 'templates','static') {
+              if (-not (Test-Path $d)) { throw "缺少目录: $d/" }
+            }
+            Write-Host "文件校验全过，开始拷贝"
+            New-Item -ItemType Directory -Path "pack/$name" -Force | Out-Null
+            foreach ($f in 'latetv.exe','N_m3u8DL-RE.exe','ffmpeg.exe','latetv.json','tasks.example.json','README.md','LICENSE') {
+              Copy-Item $f "pack/$name/"
+            }
+            Write-Host "散文件拷贝完成"
+            foreach ($d in 'templates','static') {
+              Copy-Item $d "pack/$name" -Recurse -Force
+            }
+            Write-Host "目录拷贝完成，开始压缩"
+            Compress-Archive -Path "pack/$name" -DestinationPath "$name.zip" -Force
+            Get-Item "$name.zip" | ForEach-Object { Write-Host "产物: $($_.Name) $([math]::Round($_.Length/1MB,1)) MB" }
+          } catch {
+            # ::error:: 会把真实异常挂到 check-run annotations（匿名 API 可读），绕过"看不到日志"的限制
+            Write-Host "::error::Package 失败: $($_.Exception.Message)"
+            Write-Host "::error::位置: 行$($_.InvocationInfo.ScriptLineNumber) [$($_.InvocationInfo.Line.Trim())]"
+            Get-ChildItem -Force | Select-Object -ExpandProperty Name | ForEach-Object {
+              Write-Host "::error::工作目录含: $_"
+            }
+            exit 1
           }
-          if (-not (Test-Path templates)) { throw "Package 缺少目录: templates/" }
-          if (-not (Test-Path static)) { throw "Package 缺少目录: static/" }
-          New-Item -ItemType Directory -Path "pack/$name" -Force | Out-Null
-          Copy-Item latetv.exe,N_m3u8DL-RE.exe,ffmpeg.exe,latetv.json,tasks.example.json,README.md,LICENSE "pack/$name/"
-          Copy-Item templates,static -Destination "pack/$name" -Recurse
-          Compress-Archive -Path "pack/$name" -DestinationPath "$name.zip" -Force
-          Write-Host "产物: $name.zip"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
