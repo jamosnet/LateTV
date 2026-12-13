@@ -1698,7 +1698,17 @@ def api_export():
         EXPORT_JOBS[job] = {'state': 'running', 'msg': '', 'path': '', 'size': 0,
                             't0': time.time(), 'elapsed': 0, 'count': len(segs)}
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f'{_safe_fname(state.name)}_{start}-{end}.mp4')
+    # 文件名用区间两端的实际落盘时刻（账本 mtime），跨天时结束端带日期；拿不到时刻回退 id
+    try:
+        t_first = os.path.getmtime(os.path.join(state.hdd_dir, segs[0][1]))
+        t_last = os.path.getmtime(os.path.join(state.hdd_dir, segs[-1][1]))
+        d_first, d_last = datetime.fromtimestamp(t_first), datetime.fromtimestamp(t_last)
+        span = (f"{d_first.strftime('%Y%m%d_%H%M%S')}-"
+                + (d_last.strftime('%H%M%S') if d_first.date() == d_last.date()
+                   else d_last.strftime('%Y%m%d_%H%M%S')))
+    except Exception:
+        span = f'{start}-{end}'
+    out_path = os.path.join(out_dir, f'{_safe_fname(state.name)}_{span}.mp4')
 
     def _run():
         list_path = os.path.join(out_dir, f'{job}.txt')
