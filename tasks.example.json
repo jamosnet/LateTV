@@ -1,14 +1,38 @@
 {
-    "示例频道": {
-        "name": "示例频道",
-        "url": "http://example.com/live/stream.m3u8",
-        "channel": 101,
-        "recordWindows": "6:15-7:10, 12:00-12:40",
+    "深圳卫视": {
+        "name": "深圳卫视",
+        "url": "http://tencentplay.gztv.com/live/nanguodushi.m3u8?txSecret=140110ae3d6c936a77f94c4f4d85b0d3&txTime=18d57929bd4",
+        "channel": 1050,
+        "recordWindows": "0:00-24:00",
+        "keepHours": 4.0,
+        "threadCount": 4,
+        "Proxy": "",
+        "TARGETDURATION": 3,
+        "idLianxu": "no",
+        "comment": "recordWindows 支持跨零点如 23:30-0:40；idLianxu: 序号命名(4759067.ts)选yes，时间戳命名(1796274087.ts)选no；Proxy 不需要就留空"
+    },
+    "东方卫视": {
+        "name": "东方卫视",
+        "url": "http://139.213.98.240:5003/dfws.m3u8?token=7375646f55775262b360bb28d63e4b2fae02ecbf&z=1151",
+        "channel": 111,
+        "recordWindows": "0:00-24:00",
         "keepHours": 4.0,
         "threadCount": 4,
         "Proxy": "",
         "TARGETDURATION": 3,
         "idLianxu": "yes",
-        "comment": "recordWindows 支持跨零点如 23:30-0:40；idLianxu: 序号命名(4759067.ts)选yes，时间戳命名(1796274087.ts)选no"
+        "comment": ""
+    },
+    "浙江影视娱乐": {
+        "name": "浙江影视娱乐",
+        "url": "https://ali-m-l.cztv.com/channels/lantian/channel005/1080p.m3u8",
+        "channel": 100,
+        "recordWindows": "04:00-07:30,11:40-12:20",
+        "keepHours": 4.0,
+        "threadCount": 4,
+        "Proxy": "",
+        "TARGETDURATION": 3,
+        "idLianxu": "yes",
+        "comment": ""
     }
 }

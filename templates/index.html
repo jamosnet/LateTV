@@ -21,6 +21,10 @@
             font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .25s; z-index: 2000;
         }
         .copy-toast.show { opacity: 1; }
+        /* 占位提示明显浅于真实输入值，避免误以为已填内容 */
+        .form-control::placeholder, textarea.form-control::placeholder {
+            color: #c0c4cc; opacity: 1; font-style: italic; font-weight: 300;
+        }
     </style>
 </head>
 <body>
@@ -109,6 +113,7 @@
                     <div class="d-flex gap-1 mt-1 justify-content-md-end flex-wrap">
                         <button class="btn btn-outline-secondary btn-sm" data-bs-toggle="modal" data-bs-target="#editModal{{ key|url_encode }}">编辑</button>
                         <button class="btn btn-success btn-sm" onclick="playChannel({{ task.channel }}, '{{ task.name }}')">▶ 试播</button>
+                        <a class="btn btn-outline-primary btn-sm" href="/review/{{ task.channel }}" target="_blank">回看</a>
                         <a href="/delete_task_ts_files/{{ key|urlencode }}" class="btn btn-outline-danger btn-sm"
                            onclick="return confirm('确认清空 {{ task.name }} 的全部缓存分片吗？');">清缓存</a>
                         <a href="/delete_task/{{ key|urlencode }}" class="btn btn-outline-danger btn-sm"

@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>回看：{{ task.name }}（ch{{ task.channel }}）· LateTV</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='bootstrap.min.css') }}">
+    <style>
+        body { overflow: hidden; }
+        .review-left {
+            width: 380px; min-width: 260px; height: calc(100vh - 56px);
+            overflow-y: auto; border-right: 1px solid #dee2e6; background: #f8f9fa;
+        }
+        .review-right { height: calc(100vh - 56px); display: flex; flex-direction: column; background: #111; }
+        #reviewVideo { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #000; }
+        .seg-group-title {
+            position: sticky; top: 0; z-index: 1; background: #e9ecef;
+            padding: .15rem .75rem; font-size: .78rem; font-weight: 600; color: #495057;
+        }
+        .seg-item {
+            padding: .1rem .75rem .1rem 1.5rem; font-size: .8rem; cursor: pointer;
+            display: flex; justify-content: space-between; color: #212529;
+        }
+        .seg-item:hover { background: #cfe2ff; }
+        .seg-item.active { background: #0d6efd; color: #fff; }
+        .seg-item .seg-id { color: #6c757d; font-size: .72rem; }
+        .seg-item.active .seg-id { color: #cfe2ff; }
+        .seg-item.pick-mark { box-shadow: inset 3px 0 0 #fd7e14; }
+        .trim-bar { background: #212529; color: #fff; padding: .4rem .75rem;
+                    display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+        .trim-bar .cur { font-size: .85rem; color: #ffc107; }
+        .pick-row { border: 1px solid #dee2e6; border-radius: .375rem; padding: .5rem .75rem; }
+        .pick-row.target { border-color: #0d6efd; background: #f8f9ff; }
+        .pick-row .hint { font-size: .72rem; color: #6c757d; }
+        #exportBox { font-size: .85rem; }
+    </style>
+</head>
+<body>
+<nav class="navbar navbar-dark bg-dark py-2">
+    <div class="container-fluid">
+        <span class="navbar-brand mb-0 py-0">回看：{{ task.name }}（ch{{ task.channel }}）</span>
+        <div class="d-flex gap-2">
+            <span class="navbar-text text-info" id="segCount">加载中…</span>
+            <a class="btn btn-outline-light btn-sm" href="/">返回主页</a>
+        </div>
+    </div>
+</nav>
+
+<div class="d-flex">
+    <!-- 左侧：分片列表（点哪片从哪片播） -->
+    <div class="review-left" id="segList"></div>
+
+    <!-- 右侧：播放器 + 操作条 -->
+    <div class="review-right flex-grow-1">
+        <video id="reviewVideo" controls autoplay></video>
+        <div class="trim-bar">
+            <span class="cur">当前片：<b id="curSeq">-</b>（<span id="curTime">-</span>）</span>
+            <button class="btn btn-warning btn-sm" onclick="openHead()">掐头：保留从当前片开始</button>
+            <button class="btn btn-danger btn-sm" onclick="openRange()">区间删除 / 导出 MP4</button>
+            <button class="btn btn-outline-light btn-sm" onclick="locateCur()" title="左侧列表跳到正在播放的分片">📍 定位当前片</button>
+            <span class="small text-muted ms-auto">进度条只是粗定位，精确到片请点左侧列表</span>
+        </div>
+    </div>
+</div>
+
+<!-- 掐头 / 区间删除 / 导出 弹窗 -->
+<div class="modal fade" id="opModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header py-2">
+                <h6 class="modal-title" id="opTitle">操作</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <!-- 掐头模式 -->
+                <div id="headSec" style="display:none">
+                    <div class="d-flex align-items-center gap-2 mb-2">
+                        <span class="small text-muted">基准片</span>
+                        <button class="btn btn-outline-secondary btn-sm" onclick="moveHead(-1)">← 上一片</button>
+                        <b id="headBase">-</b>
+                        <button class="btn btn-outline-secondary btn-sm" onclick="moveHead(1)">下一片 →</button>
+                    </div>
+                    <div id="headPreview" class="border rounded p-2 small bg-light"></div>
+                    <div class="small text-danger mt-2">删除不可恢复！录制中的频道不受影响，新分片照常入库。</div>
+                </div>
+                <!-- 区间模式 -->
+                <div id="rangeSec" style="display:none">
+                    <div class="small text-muted mb-2">
+                        选法：点左侧列表的分片填入当前选中的栏位（橙色标记）；也可用 ← → 微调或直接输入 id。
+                    </div>
+                    <div class="pick-row mb-2" id="rowStart" onclick="setPickTarget('start')">
+                        <div class="d-flex align-items-center gap-2">
+                            <b>起始片</b>
+                            <button class="btn btn-outline-secondary btn-sm py-0" onclick="movePick('start',-1)">←</button>
+                            <input type="number" id="inpStart" class="form-control form-control-sm" style="width:130px"
+                                   onclick="setPickTarget('start')" oninput="onInputId('start')">
+                            <button class="btn btn-outline-secondary btn-sm py-0" onclick="movePick('start',1)">→</button>
+                            <button class="btn btn-outline-primary btn-sm py-0" onclick="pickCur('start')">取当前播放</button>
+                        </div>
+                        <div class="hint" id="hintStart">落盘时刻：-</div>
+                    </div>
+                    <div class="pick-row mb-2" id="rowEnd" onclick="setPickTarget('end')">
+                        <div class="d-flex align-items-center gap-2">
+                            <b>结束片</b>
+                            <button class="btn btn-outline-secondary btn-sm py-0" onclick="movePick('end',-1)">←</button>
+                            <input type="number" id="inpEnd" class="form-control form-control-sm" style="width:130px"
+                                   onclick="setPickTarget('end')" oninput="onInputId('end')">
+                            <button class="btn btn-outline-secondary btn-sm py-0" onclick="movePick('end',1)">→</button>
+                            <button class="btn btn-outline-primary btn-sm py-0" onclick="pickCur('end')">取当前播放</button>
+                        </div>
+                        <div class="hint" id="hintEnd">落盘时刻：-</div>
+                    </div>
+                    <div id="rangePreview" class="border rounded p-2 small bg-light"></div>
+                    <div class="small text-danger mt-2">删除不可恢复！录制中的频道不受影响，新分片照常入库。</div>
+                </div>
+                <!-- 导出状态区 -->
+                <div id="exportBox" class="border rounded p-2 mt-2 bg-light" style="display:none">
+                    <div id="exportMsg">-</div>
+                    <div class="d-flex gap-2 mt-2">
+                        <a class="btn btn-success btn-sm" id="btnDl" style="display:none" download>⬇ 下载 MP4</a>
+                        <button class="btn btn-outline-danger btn-sm" id="btnDelExport" style="display:none"
+                                onclick="deleteExport()">删除导出文件</button>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer py-1">
+                <button class="btn btn-secondary btn-sm" data-bs-dismiss="modal">取消</button>
+                <button class="btn btn-danger btn-sm" id="btnDel" style="display:none" onclick="doHead()">确认删除</button>
+                <button class="btn btn-danger btn-sm" id="btnRangeDel" style="display:none" onclick="doRangeDelete()">删除区间</button>
+                <button class="btn btn-success btn-sm" id="btnExport" style="display:none" onclick="doExport()">⬇ 合成 MP4</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script src="{{ url_for('static', filename='jquery-3.6.0.min.js') }}"></script>
+<script src="{{ url_for('static', filename='bootstrap.bundle.min.js') }}"></script>
+<script src="{{ url_for('static', filename='hls.min.js') }}"></script>
+<script>
+    const CH = {{ task.channel }};
+    const TD = {{ task.TARGETDURATION }};
+    let segs = [];              // [{id, t, s}] 升序
+    let segMap = {};            // id -> {t, s, idx}
+    let curId = 0;              // 当前播放分片 id
+    let hls = null;
+    let groups = [];            // [{minuteKey, items:[...]}]
+    let renderedGroups = 0;
+    let scrollOnce = false;     // 仅点击跳播时允许一次自动滚动定位
+    let opModal = null;
+    // 掐头
+    let headBaseIdx = 0;
+    // 区间
+    let pickTarget = 'start';   // 列表点击填入的目标栏位
+    let rangeIdx = { start: 0, end: 0 };   // segs 下标
+    let pickMarks = {};         // id -> true（左侧列表橙色标记）
+    // 导出
+    let exportJob = null;
+    let exportTimer = null;
+    const fmtT = t => { const d = new Date(t * 1000);
+        return isNaN(t) || !t ? '??:??:??' :
+            `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`; };
+    const fmtMB = s => s >= 1048576 ? (s/1048576).toFixed(1) + ' MB' : Math.round(s/1024) + ' KB';
+
+    // ---- 加载分片列表并渲染（按分钟分组，滚动增量加载）----
+    function loadSegments() {
+        return fetch(`/${CH}/segments`).then(r => r.json()).then(d => {
+            if (d.error) { $('#segCount').text(d.error); return; }
+            segs = d.segments;
+            segMap = {};
+            segs.forEach((s, i) => segMap[s.id] = { ...s, idx: i });
+            $('#segCount').text(`${d.name} · ${segs.length} 片`);
+            buildGroups();
+            renderGroups(true);
+        });
+    }
+
+    function buildGroups() {
+        groups = [];
+        let cur = null;
+        for (const s of segs) {
+            const d = new Date(s.t * 1000);
+            const key = s.t ? `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}` : '未知时间';
+            if (!cur || cur.key !== key) { cur = { key, items: [] }; groups.push(cur); }
+            cur.items.push(s);
+        }
+    }
+
+    function renderGroups(reset) {
+        const box = document.getElementById('segList');
+        if (reset) { box.innerHTML = ''; renderedGroups = 0; }
+        const frag = document.createDocumentFragment();
+        const end = Math.min(renderedGroups + 40, groups.length);
+        for (let gi = renderedGroups; gi < end; gi++) {
+            const g = groups[gi];
+            const title = document.createElement('div');
+            title.className = 'seg-group-title';
+            title.textContent = `${g.key}　${g.items.length} 片`;
+            frag.appendChild(title);
+            for (const s of g.items) {
+                const row = document.createElement('div');
+                row.className = 'seg-item' + (pickMarks[s.id] ? ' pick-mark' : '');
+                row.dataset.id = s.id;
+                row.innerHTML = `<span>${fmtT(s.t)}</span><span class="seg-id">id ${s.id} · ${fmtMB(s.s)}</span>`;
+                row.onclick = () => onRowClick(s.id);
+                frag.appendChild(row);
+            }
+        }
+        renderedGroups = end;
+        box.appendChild(frag);
+    }
+
+    // 滚动到底部附近加载更多组
+    document.getElementById('segList').addEventListener('scroll', function () {
+        if (this.scrollTop + this.clientHeight > this.scrollHeight - 200) {
+            if (renderedGroups < groups.length) renderGroups(false);
+        }
+    });
+
+    function highlight(id) {
+        document.querySelectorAll('.seg-item.active').forEach(el => el.classList.remove('active'));
+        const row = document.querySelector(`.seg-item[data-id="${id}"]`);
+        if (row) row.classList.add('active');
+        return row;
+    }
+
+    // 自动滚动：只在点击跳播后第一次分片切换时执行一次，其余时候绝不抢滚动条
+    function scrollToRow(row) {
+        if (!row) return;
+        const box = document.getElementById('segList');
+        box.scrollTop = row.offsetTop - box.clientHeight / 2;
+    }
+
+    function locateCur() { scrollToRow(highlight(curId)); }
+
+    // ---- 播放 ----
+    function startPlayer(fromId) {
+        const video = document.getElementById('reviewVideo');
+        const src = `/${CH}/vod.m3u8` + (fromId ? `?from=${fromId}` : '');
+        if (window.Hls && Hls.isSupported()) {
+            if (hls) hls.destroy();
+            hls = new Hls({ maxBufferLength: 30 });
+            hls.loadSource(src);
+            hls.attachMedia(video);
+            hls.on(Hls.Events.FRAG_CHANGED, (_, data) => {
+                const m = data.frag.url.match(/(\d+)\.ts/);
+                if (!m) return;
+                curId = parseInt(m[1], 10);
+                document.getElementById('curSeq').textContent = curId;
+                const info = segMap[curId];
+                document.getElementById('curTime').textContent = info ? fmtT(info.t) : '-';
+                const row = highlight(curId);
+                if (scrollOnce) { scrollToRow(row); scrollOnce = false; }
+            });
+            hls.on(Hls.Events.ERROR, (_, data) => {
+                if (data.fatal) console.error('播放错误:', data.details);
+            });
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+            video.src = src;
+        }
+    }
+
+    // 列表点击：区间弹窗打开时=填栏位，否则=跳播
+    function onRowClick(id) {
+        if (opModal && opModal._isShown && $('#rangeSec').is(':visible')) {
+            setPick(pickTarget, id);
+            return;
+        }
+        scrollOnce = true;
+        startPlayer(id);
+    }
+
+    function playFrom(id) { scrollOnce = true; startPlayer(id); }
+
+    // ---- 掐头 ----
+    function openHead() {
+        if (!segs.length) { alert('缓存为空'); return; }
+        headBaseIdx = segMap[curId] ? segMap[curId].idx : segs.length - 1;
+        $('#headSec').show(); $('#rangeSec').hide();
+        $('#btnDel').show(); $('#btnRangeDel').hide(); $('#btnExport').hide();
+        $('#exportBox').hide();
+        $('#opTitle').text('掐头：保留从基准片开始');
+        refreshHead();
+        getModal().show();
+    }
+
+    function moveHead(delta) {
+        headBaseIdx = Math.max(0, Math.min(headBaseIdx + delta, segs.length - 1));
+        refreshHead();
+    }
+
+    function refreshHead() {
+        const base = segs[headBaseIdx];
+        document.getElementById('headBase').textContent = `${base.id}（${fmtT(base.t)}）`;
+        const doomed = segs.slice(0, headBaseIdx);
+        let bytes = 0; doomed.forEach(s => bytes += s.s);
+        const range = doomed.length ? `落盘 ${fmtT(doomed[0].t)} – ${fmtT(doomed[doomed.length-1].t)}` : '（无）';
+        document.getElementById('headPreview').innerHTML =
+            `将删除基准片之前的 <b>${doomed.length}</b> 片（${range}），释放约 <b>${fmtMB(bytes)}</b>。<br>` +
+            `保留 id ≥ ${base.id} 的全部内容。`;
+    }
+
+    function doHead() {
+        const base = segs[headBaseIdx];
+        fetch('/api/trim', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ channel: CH, seq: base.id })
+        }).then(r => r.json()).then(d => {
+            if (!d.ok) { alert('掐头失败：' + (d.msg || '未知错误')); return; }
+            getModal().hide();
+            loadSegments().then(() => startPlayer(base.id));
+            alert(`已删除 ${d.deleted} 片，释放 ${d.freed_mb} MB`);
+        }).catch(e => alert('请求失败：' + e));
+    }
+
+    // ---- 区间选择 ----
+    function openRange() {
+        if (!segs.length) { alert('缓存为空'); return; }
+        const cur = segMap[curId] ? segMap[curId].idx : 0;
+        rangeIdx = { start: 0, end: cur };   // 默认：最旧片 → 当前播放片
+        pickMarks = {};
+        $('#headSec').hide(); $('#rangeSec').show();
+        $('#btnDel').hide(); $('#btnRangeDel').show(); $('#btnExport').show();
+        $('#exportBox').hide();
+        $('#opTitle').text('区间删除 / 导出 MP4');
+        setPickTarget('start');
+        refreshRange();
+        getModal().show();
+    }
+
+    function getModal() {
+        if (!opModal) opModal = new bootstrap.Modal(document.getElementById('opModal'));
+        return opModal;
+    }
+
+    function setPickTarget(t) {
+        pickTarget = t;
+        $('#rowStart').toggleClass('target', t === 'start');
+        $('#rowEnd').toggleClass('target', t === 'end');
+    }
+
+    function applyPickMarks() {
+        pickMarks = {};
+        ['start', 'end'].forEach(k => {
+            const s = segs[rangeIdx[k]];
+            if (s) pickMarks[s.id] = true;
+        });
+        document.querySelectorAll('.seg-item').forEach(el => {
+            el.classList.toggle('pick-mark', !!pickMarks[el.dataset.id]);
+        });
+    }
+
+    function setPick(t, id) {
+        const info = segMap[id];
+        if (!info) return;
+        rangeIdx[t] = info.idx;
+        $(`#inp${t === 'start' ? 'Start' : 'End'}`).val(id);
+        $(`#hint${t === 'start' ? 'Start' : 'End'}`).text('落盘时刻：' + fmtT(info.t));
+        applyPickMarks();
+        refreshRange();
+    }
+
+    function movePick(t, delta) {
+        rangeIdx[t] = Math.max(0, Math.min(rangeIdx[t] + delta, segs.length - 1));
+        setPick(t, segs[rangeIdx[t]].id);
+    }
+
+    function pickCur(t) {
+        if (segMap[curId]) setPick(t, curId);
+    }
+
+    function onInputId(t) {
+        const id = parseInt($(`#inp${t === 'start' ? 'Start' : 'End'}`).val(), 10);
+        if (segMap[id]) setPick(t, id);
+    }
+
+    function refreshRange() {
+        if (rangeIdx.start > rangeIdx.end) {
+            document.getElementById('rangePreview').innerHTML =
+                '<span class="text-danger">起始片在结束片之后，请调整。</span>';
+            return;
+        }
+        const doomed = segs.slice(rangeIdx.start, rangeIdx.end + 1);
+        let bytes = 0; doomed.forEach(s => bytes += s.s);
+        const range = `落盘 ${fmtT(doomed[0].t)} – ${fmtT(doomed[doomed.length-1].t)}`;
+        document.getElementById('rangePreview').innerHTML =
+            `区间 <b>${doomed.length}</b> 片（${range}），合计 <b>${fmtMB(bytes)}</b>。<br>` +
+            `删除区间：两 id 之间（含端点）全部清除；<br>合成 MP4：约 ${fmtMB(bytes)} 的无损 mp4，稍后可下载或删除。`;
+    }
+
+    function doRangeDelete() {
+        if (rangeIdx.start > rangeIdx.end) { alert('起始片在结束片之后'); return; }
+        const s = segs[rangeIdx.start], e = segs[rangeIdx.end];
+        if (!confirm(`确定删除 ${s.id} – ${e.id} 之间的全部分片？不可恢复！`)) return;
+        fetch('/api/trim_range', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ channel: CH, start: s.id, end: e.id })
+        }).then(r => r.json()).then(d => {
+            if (!d.ok) { alert('删除失败：' + (d.msg || '未知错误')); return; }
+            getModal().hide();
+            loadSegments().then(() => startPlayer(0));
+            alert(`已删除 ${d.deleted} 片，释放 ${d.freed_mb} MB`);
+        }).catch(e => alert('请求失败：' + e));
+    }
+
+    // ---- 导出 MP4 ----
+    function doExport() {
+        if (rangeIdx.start > rangeIdx.end) { alert('起始片在结束片之后'); return; }
+        const s = segs[rangeIdx.start], e = segs[rangeIdx.end];
+        $('#exportBox').show();
+        $('#btnDl').hide(); $('#btnDelExport').hide();
+        $('#exportMsg').html('<span class="spinner-border spinner-border-sm"></span> 正在提交…');
+        fetch('/api/export', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ channel: CH, start: s.id, end: e.id })
+        }).then(r => r.json()).then(d => {
+            if (!d.ok) {
+                $('#exportMsg').html(`<span class="text-danger">${d.msg}</span>`);
+                return;
+            }
+            exportJob = d.job;
+            $('#exportMsg').text(`正在合成 ${d.count} 片（约 ${d.total_mb} MB）…`);
+            pollExport();
+        }).catch(e => { $('#exportMsg').text('请求失败：' + e); });
+    }
+
+    function pollExport() {
+        clearInterval(exportTimer);
+        exportTimer = setInterval(() => {
+            fetch(`/api/export/status?job=${encodeURIComponent(exportJob)}`)
+                .then(r => r.json()).then(d => {
+                    if (!d.ok) { $('#exportMsg').text(d.msg || '任务不存在'); clearInterval(exportTimer); return; }
+                    if (d.state === 'running') {
+                        $('#exportMsg').html(`<span class="spinner-border spinner-border-sm"></span> ` +
+                            `合成中… 已用时 ${d.elapsed}s（合成完后可下载，文件保留在 exports 目录）`);
+                    } else {
+                        clearInterval(exportTimer);
+                        if (d.state === 'done') {
+                            $('#exportMsg').html(`<b class="text-success">${d.msg}</b><br>` +
+                                `文件：${d.path.replace(/^.*[\\/]/, '')}（${fmtMB(d.size)}）` +
+                                `　磁盘位置：${d.path}`);
+                            const dl = document.getElementById('btnDl');
+                            dl.href = `/api/export/download?job=${encodeURIComponent(exportJob)}`;
+                            dl.style.display = '';
+                            document.getElementById('btnDelExport').style.display = '';
+                        } else {
+                            $('#exportMsg').html(`<span class="text-danger">合成失败：${d.msg}</span>`);
+                        }
+                    }
+                }).catch(() => {});
+        }, 1500);
+    }
+
+    function deleteExport() {
+        if (!exportJob) return;
+        fetch('/api/export/delete', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ job: exportJob })
+        }).then(r => r.json()).then(d => {
+            if (d.ok) {
+                $('#exportBox').hide();
+            } else {
+                alert('删除失败：' + (d.msg || '未知错误'));
+            }
+        }).catch(e => alert('请求失败：' + e));
+    }
+
+    // 弹窗关闭后：取消列表点击的"填栏位"模式
+    document.getElementById('opModal').addEventListener('hidden.bs.modal', () => {
+        pickMarks = {};
+        document.querySelectorAll('.seg-item.pick-mark').forEach(el => el.classList.remove('pick-mark'));
+    });
+
+    // ---- 启动 ----
+    loadSegments().then(() => startPlayer(0));
+</script>
+</body>
+</html>

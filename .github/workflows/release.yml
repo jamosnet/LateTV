@@ -157,6 +157,8 @@ jobs:
               Copy-Item $f "pack/$name/"
             }
             Write-Host "散文件拷贝完成"
+            # 解压即可用：直接附带 tasks.json（内容=示例三频道），用户照着改
+            Copy-Item tasks.example.json "pack/$name/tasks.json"
             foreach ($d in 'templates','static') {
               Copy-Item $d "pack/$name" -Recurse -Force
             }

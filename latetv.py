@@ -1476,6 +1476,314 @@ def m3u8_response(content):
                     headers={'Access-Control-Allow-Origin': '*'})
 
 
+# ================= 独立回看页（VOD 全片拖动 + 分片级掐头掐尾）=================
+
+@app.route('/review/<int:channel>')
+def review_page(channel):
+    state = get_channel_state(channel)
+    if not state:
+        return f"频道 {channel} 未找到。", 404
+    return render_template('review.html', task=state, url_port=(
+        request.host.split(':')[1] if ':' in request.host else '80'))
+
+
+@app.route('/<int:channel>/vod.m3u8')
+@timing_decorator('')
+def generate_vod_m3u8(channel):
+    """VOD/EVENT 型全量清单：?from=起始分片id，从该片开始一直播到缓存末尾。
+    录制窗口内用 EVENT 型（hls.js 持续轮询、可任意拖动）；窗口外补 ENDLIST 封闭清单。"""
+    state = get_channel_state(channel)
+    if not state:
+        return f"频道 {channel} 未找到。", 404
+    state.reqStamp = time.time()
+    from_seq = request.args.get('from', type=int) or 0
+    TD = state.TARGETDURATION
+    with state.lock:
+        body = []
+        first_id = 0
+        prev = None
+        disc_n = 0
+        seg_n = 0
+        for fid in state.ids:
+            if from_seq and fid < from_seq:
+                continue
+            fname = state.fn.get(fid)
+            if not fname:
+                continue
+            if not body:
+                first_id = fid
+            elif state.id_lianxu and fid != prev + 1:
+                body.append('#EXT-X-DISCONTINUITY')
+                disc_n += 1
+            body.append(f'#EXTINF:{TD - 0.5:.6f},')
+            body.append(fname)
+            seg_n += 1
+            prev = fid
+        if not body:
+            return m3u8_response(
+                f'#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{TD}\n#EXT-X-ENDLIST\n')
+        head = ['#EXTM3U', '#EXT-X-VERSION:3', f'#EXT-X-TARGETDURATION:{TD}',
+                '#EXT-X-PLAYLIST-TYPE:EVENT', f'#EXT-X-MEDIA-SEQUENCE:{first_id}']
+        in_win, _ = window_state(state.windows)
+        if not in_win:
+            body.append('#EXT-X-ENDLIST')
+        content = '\n'.join(head + body)
+        hls_log_write(f'ch{channel} VOD 清单下发 from={from_seq} 片数={seg_n} '
+                      f'断档={disc_n} 窗口内={in_win}')
+    return m3u8_response(content)
+
+
+@app.route('/<int:channel>/segments')
+def channel_segments(channel):
+    """回看页分片列表：id 升序 + 落盘时刻（账本 mtime）+ 大小。"""
+    state = get_channel_state(channel)
+    if not state:
+        return {'error': f'频道 {channel} 未找到'}, 404
+    with db_lock:
+        rows = db_conn.execute('SELECT fname, mtime, size FROM segments WHERE channel=?',
+                               (channel,)).fetchall()
+    meta = {r[0]: (r[1], r[2]) for r in rows}
+    segs = []
+    with state.lock:
+        for fid in state.ids:
+            fname = state.fn.get(fid)
+            if not fname:
+                continue
+            mt, sz = meta.get(fname, (0, 0))
+            segs.append({'id': fid, 't': int(mt), 's': sz})
+    return {'name': state.name, 'td': state.TARGETDURATION,
+            'count': len(segs), 'segments': segs}
+
+
+def _purge_segments(state, doomed):
+    """删除指定分片：内存 ids/fn + 账本 + 磁盘文件三同步。
+    播放锚点若被删则重置（下次拉清单从最旧分片开播）。返回 (deleted_fnames, freed_bytes)。"""
+    deleted = []
+    with state.lock:
+        doomed_set = set(doomed)
+        state.ids = [i for i in state.ids if i not in doomed_set]
+        for fid in doomed:
+            fname = state.fn.pop(fid, None)
+            if fname:
+                deleted.append(fname)
+        if state.anchor_seq and state.anchor_seq not in state.fn:
+            state.anchor_seq = 0
+            state.anchor_stamp = 0.0
+            state.playhead_seq = 0
+            state.m3u8_content = ''
+    freed = 0
+    for fname in deleted:
+        try:
+            p = os.path.join(state.hdd_dir, fname)
+            freed += os.path.getsize(p)
+            os.remove(p)
+        except OSError:
+            pass
+    db_delete(state.channel, deleted)
+    return deleted, freed
+
+
+def _purge_and_reply(state, doomed, log_tag):
+    deleted, freed = _purge_segments(state, doomed)
+    freed_mb = round(freed / 1048576, 1)
+    print(f'[回看] {state.name} ch{state.channel} {log_tag}：删除 {len(deleted)} 片，'
+          f'释放 {freed_mb}MB', ymd())
+    return {'ok': True, 'deleted': len(deleted), 'freed_mb': freed_mb}
+
+
+@app.route('/api/trim', methods=['POST'])
+def api_trim():
+    """掐头：删除基准分片之前的全部分片（保留从基准片开始）。
+    正在录制不受影响（新分片 id 更大，照常入库）。"""
+    data = request.get_json(force=True)
+    try:
+        channel = int(data['channel'])
+        seq = int(data['seq'])
+    except Exception:
+        return {'ok': False, 'msg': '参数错误'}, 400
+    state = get_channel_state(channel)
+    if not state:
+        return {'ok': False, 'msg': '频道不存在'}, 404
+    with state.lock:
+        hi = bisect.bisect_left(state.ids, seq)   # ids[:hi] 全部 < seq
+        doomed = state.ids[:hi]
+    return _purge_and_reply(state, doomed, f'掐头（保留自 id={seq}）')
+
+
+@app.route('/api/trim_range', methods=['POST'])
+def api_trim_range():
+    """区间删除：删除 [start, end] 闭区间内的全部分片（含端点）。"""
+    data = request.get_json(force=True)
+    try:
+        channel = int(data['channel'])
+        start = int(data['start'])
+        end = int(data['end'])
+    except Exception:
+        return {'ok': False, 'msg': '参数错误'}, 400
+    if start > end:
+        return {'ok': False, 'msg': '起始片不能大于结束片'}, 400
+    state = get_channel_state(channel)
+    if not state:
+        return {'ok': False, 'msg': '频道不存在'}, 404
+    with state.lock:
+        lo = bisect.bisect_left(state.ids, start)
+        hi = bisect.bisect_right(state.ids, end)
+        doomed = state.ids[lo:hi]
+    return _purge_and_reply(state, doomed, f'区间删除 {start}-{end}')
+
+
+# ---- 区间合成 MP4（concat 无损拷流）----
+EXPORT_JOBS = {}
+export_jobs_lock = threading.Lock()
+
+
+def _find_ffmpeg():
+    """优先 exe 同目录（与 N_m3u8DL-RE 共用），其次 PATH。"""
+    cand = prog_path('ffmpeg.exe')
+    if os.path.isfile(cand):
+        return cand
+    return shutil.which('ffmpeg')
+
+
+def _safe_fname(s):
+    return re.sub(r'[\\/:*?"<>|]', '_', str(s)).strip() or 'export'
+
+
+@app.route('/api/export', methods=['POST'])
+def api_export():
+    """区间合成 MP4：按账本顺序 concat 拷流（无损），空间不足直接拒绝并说明需要多少。"""
+    data = request.get_json(force=True)
+    try:
+        channel = int(data['channel'])
+        start = int(data['start'])
+        end = int(data['end'])
+    except Exception:
+        return {'ok': False, 'msg': '参数错误'}, 400
+    if start > end:
+        return {'ok': False, 'msg': '起始片不能大于结束片'}, 400
+    state = get_channel_state(channel)
+    if not state:
+        return {'ok': False, 'msg': '频道不存在'}, 404
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        return {'ok': False, 'msg': '未找到 ffmpeg：请与 latetv.exe 同目录放置，或加入 PATH 环境变量'}, 400
+    with state.lock:
+        lo = bisect.bisect_left(state.ids, start)
+        hi = bisect.bisect_right(state.ids, end)
+        segs = [(fid, state.fn[fid]) for fid in state.ids[lo:hi] if fid in state.fn]
+    if not segs:
+        return {'ok': False, 'msg': '区间内没有可用的分片'}, 400
+    total = 0
+    for _, fname in segs:
+        try:
+            total += os.path.getsize(os.path.join(state.hdd_dir, fname))
+        except OSError:
+            pass
+    # 空间预估：mp4 与 ts 总量相当，留 10% 容器余量 + 50MB 缓冲
+    need = total * 1.1 + 50 * 1048576
+    out_dir = prog_path('exports')
+    try:
+        free = shutil.disk_usage(out_dir if os.path.isdir(out_dir) else startup_directory).free
+    except Exception:
+        free = None
+    if free is not None and free < need:
+        return {'ok': False, 'msg': f'磁盘剩余 {free / 1073741824:.1f} GB，不够完成本次合成：'
+                                    f'区间 {len(segs)} 片共 {total / 1073741824:.2f} GB，'
+                                    f'需要约 {need / 1073741824:.1f} GB，请先清理空间再试'}
+    job = f'ch{channel}_{start}_{end}'
+    with export_jobs_lock:
+        old = EXPORT_JOBS.get(job)
+        if old and old['state'] == 'running':
+            return {'ok': False, 'msg': '该区间的合成已在进行中，请稍候'}, 400
+        EXPORT_JOBS[job] = {'state': 'running', 'msg': '', 'path': '', 'size': 0,
+                            't0': time.time(), 'elapsed': 0, 'count': len(segs)}
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, f'{_safe_fname(state.name)}_{start}-{end}.mp4')
+
+    def _run():
+        list_path = os.path.join(out_dir, f'{job}.txt')
+        try:
+            lines = []
+            for _, fname in segs:
+                p = os.path.join(state.hdd_dir, fname)
+                if not os.path.isfile(p):
+                    continue   # 合成期间被 keepHours 清理掉的边缘分片，跳过
+                q = p.replace('\\', '/').replace("'", "'\\''")
+                lines.append(f"file '{q}'")
+            if not lines:
+                raise RuntimeError('区间分片已全部被清理，无法合成')
+            with open(list_path, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(lines))
+            cmd = [ffmpeg, '-y', '-hide_banner', '-loglevel', 'error',
+                   '-f', 'concat', '-safe', '0', '-i', list_path,
+                   '-c', 'copy', '-movflags', '+faststart', out_path]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+            if proc.returncode != 0:
+                raise RuntimeError('ffmpeg 失败: ' + (proc.stderr or '').strip()[-400:])
+            size = os.path.getsize(out_path)
+            with export_jobs_lock:
+                EXPORT_JOBS[job].update(
+                    state='done', path=out_path, size=size, count=len(lines),
+                    elapsed=round(time.time() - EXPORT_JOBS[job]['t0'], 1),
+                    msg=f'已合成 {len(lines)} 片（用时 {EXPORT_JOBS[job]["elapsed"]}s）')
+        except Exception as e:
+            with export_jobs_lock:
+                EXPORT_JOBS[job].update(state='error', msg=str(e)[:400],
+                                        elapsed=round(time.time() - EXPORT_JOBS[job]['t0'], 1))
+        finally:
+            try:
+                os.remove(list_path)
+            except OSError:
+                pass
+
+    threading.Thread(target=_run, daemon=True).start()
+    print(f'[导出] {state.name} ch{channel} 开始合成 {start}-{end}'
+          f'（{len(segs)} 片，约 {total / 1048576:.0f}MB）', ymd())
+    return {'ok': True, 'job': job, 'count': len(segs), 'total_mb': round(total / 1048576, 1)}
+
+
+@app.route('/api/export/status')
+def api_export_status():
+    job = request.args.get('job', '')
+    with export_jobs_lock:
+        info = EXPORT_JOBS.get(job)
+        if not info:
+            return {'ok': False, 'msg': '任务不存在'}, 404
+        d = dict(info)
+    if d['state'] == 'running':
+        d['elapsed'] = round(time.time() - d['t0'], 1)
+    return {'ok': True, **d}
+
+
+@app.route('/api/export/download')
+def api_export_download():
+    job = request.args.get('job', '')
+    with export_jobs_lock:
+        info = dict(EXPORT_JOBS.get(job) or {})
+    if not info or info.get('state') != 'done':
+        return '导出任务不存在或未完成', 404
+    if not os.path.isfile(info.get('path', '')):
+        return '导出文件已被删除', 404
+    return send_from_directory(os.path.dirname(info['path']),
+                               os.path.basename(info['path']), as_attachment=True)
+
+
+@app.route('/api/export/delete', methods=['POST'])
+def api_export_delete():
+    data = request.get_json(force=True)
+    job = str(data.get('job', ''))
+    with export_jobs_lock:
+        info = EXPORT_JOBS.pop(job, None)
+    if not info:
+        return {'ok': False, 'msg': '任务不存在'}, 404
+    if info.get('path'):
+        try:
+            os.remove(info['path'])
+        except OSError:
+            pass
+    return {'ok': True}
+
+
 @app.route('/<int:channel>/m3u8')
 @timing_decorator('')
 def generate_m3u8(channel):
