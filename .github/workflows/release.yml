@@ -42,13 +42,44 @@ jobs:
           pip install -r requirements.txt
           pip install nuitka==1.9.7 zstandard ordered-set
 
+      # GitHub runner 的 Defender 会把 Nuitka 编译的 exe 当恶意软件实时隔离
+      # （Build 步骤 exit 0 但产物几秒后消失，Package 报缺少 latetv.exe）——先排除再编译
+      - name: Exclude workspace from Defender
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE -ErrorAction SilentlyContinue
+          Write-Host "Defender 实时保护已关 + workspace 已加排除"
+
       # 与作者本机验证过的打包命令一致（--onefile 不可少，否则产出 .dist 目录而非单 exe）
+      # --assume-yes-for-downloads：CI 无交互 stdin，Nuitka 询问下载 winlibs gcc 时读到 EOF 直接 FATAL，
+      # 必须自动确认（runner 自带 gcc 架构/版本不匹配会被忽略，必须下载 Nuitka 指定的 winlibs gcc）
+      # 退出码检查：pwsh 步骤里外部命令失败不会自动让 step 失败，必须显式检查 $LASTEXITCODE
       - name: Build exe (Nuitka)
-        run: >
-          nuitka --mingw64 --standalone --onefile --show-progress
-          --nofollow-import-to=tk-inter
-          --include-module=certifi --include-package-data=certifi
-          --remove-output latetv.py
+        shell: pwsh
+        run: |
+          cmd /c "nuitka --mingw64 --standalone --onefile --assume-yes-for-downloads --show-progress --nofollow-import-to=tk-inter --include-module=certifi --include-package-data=certifi --remove-output latetv.py > build_log.txt 2>&1"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Nuitka 编译失败，退出码 $LASTEXITCODE，日志最后 40 行："
+            Get-Content build_log.txt -Tail 40 | ForEach-Object { Write-Host "::error::$_" }
+            throw "Nuitka 编译失败: 退出码 $LASTEXITCODE"
+          }
+          Write-Host "Nuitka 编译成功"
+
+      - name: Verify exe exists
+        shell: pwsh
+        run: |
+          if (Test-Path latetv.exe) {
+            Write-Host "latetv.exe 生成成功，大小: $((Get-Item latetv.exe).Length) 字节"
+          } else {
+            Write-Host "::error::latetv.exe 未生成！全盘查找 exe："
+            Get-ChildItem -Path . -Recurse -Filter *.exe -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "::error::找到: $($_.FullName) ($($_.Length) 字节)" }
+            Write-Host "::error::Defender 最近的威胁检测："
+            Get-MpThreatDetection -ErrorAction SilentlyContinue | Select-Object -First 10 |
+              ForEach-Object { Write-Host "::error::检测记录: $($_.InitialDetectionTime) 资源=$($_.Resources -join ',')" }
+            exit 1
+          }
 
       - name: Download N_m3u8DL-RE
         shell: pwsh
