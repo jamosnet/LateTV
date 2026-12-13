@@ -17,15 +17,15 @@ jobs:
       matrix:
         include:
           # 32 位：Python 3.8.1 x86，Win7 可运行；下载器用 NT6.0(Vista/Win7) 兼容构建
+          # 两个平台统一用同一个 32 位 ffmpeg（ffbinaries 4.4 起停止 windows-32 构建；
+          # 32 位 exe 在 64 位 Windows 上经 WOW64 同样可运行，无需按位宽分两套）
           - arch: x86
             tag: win32
             dlre_patterns: '*NT6.0-x86*,*x86*'
-            ffmpeg_platform: windows-32
           # 64 位：同版本 Python x64
           - arch: x64
             tag: win64
             dlre_patterns: '*NT6.0-x64*,*win-x64*'
-            ffmpeg_platform: windows-64
     env:
       DLRE_VERSION: v0.6.0-beta   # 锁定作者验证过的下载器版本
 
@@ -72,17 +72,17 @@ jobs:
           Copy-Item dlre_tool\*\N_m3u8DL-RE.exe,dlre_tool\N_m3u8DL-RE.exe -Destination . -ErrorAction SilentlyContinue
           if (-not (Test-Path N_m3u8DL-RE.exe)) { throw "解包后未找到 N_m3u8DL-RE.exe" }
 
-      - name: Download ffmpeg
+      # 两个平台统一同一个 32 位 ffmpeg：win32 必须用它；win64 经 WOW64 也能跑 32 位 exe
+      - name: Download ffmpeg (32-bit, shared by both jobs)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $plat = '${{ matrix.ffmpeg_platform }}'
           $done = $false
-          # 首选 ffbinaries（4.4.1 → latest 依次尝试）
-          foreach ($ver in '4.4.1', 'latest') {
+          # 首选 ffbinaries 4.2（最后一个带 windows-32 构建的版本）
+          foreach ($ver in '4.2') {
             try {
               $meta = Invoke-RestMethod "https://ffbinaries.com/api/v1/version/$ver" -TimeoutSec 30
-              $url = $meta.bin.$plat.ffmpeg
+              $url = $meta.bin.'windows-32'.ffmpeg
               if ($url) {
                 Write-Host "ffbinaries $ver -> $url"
                 Invoke-WebRequest $url -OutFile ff.zip -TimeoutSec 300
@@ -92,20 +92,16 @@ jobs:
               }
             } catch { Write-Host "ffbinaries $ver 失败: $($_.Exception.Message)" }
           }
-          # 回退：eugeneware/ffmpeg-static（ia32=32 位 Windows，x64=64 位；gzip 单文件）
+          # 回退：ffmpeg-static b4.4 的 win32-ia32.gz（直连固定 URL，不走 API 免限流）
           if (-not $done) {
-            $want = if ($plat -eq 'windows-32') { 'ffmpeg-win32-ia32.gz' } else { 'ffmpeg-win32-x64.gz' }
             try {
-              $r = Invoke-RestMethod 'https://api.github.com/repos/eugeneware/ffmpeg-static/releases/latest' -TimeoutSec 30
-              $a = $r.assets | Where-Object { $_.name -eq $want } | Select-Object -First 1
-              if ($a) {
-                Write-Host "ffmpeg-static -> $($a.browser_download_url)"
-                Invoke-WebRequest $a.browser_download_url -OutFile ff.bin.gz -TimeoutSec 300
-                $in = [IO.File]::OpenRead('ff.bin.gz'); $out = [IO.File]::Create('ffmpeg.exe')
-                $g = New-Object IO.Compression.GzipStream($in, [IO.Compression.CompressionMode]::Decompress)
-                $g.CopyTo($out); $g.Dispose(); $out.Dispose(); $in.Dispose()
-                $done = $true
-              }
+              $url = 'https://github.com/eugeneware/ffmpeg-static/releases/download/b4.4/win32-ia32.gz'
+              Write-Host "ffmpeg-static 回退 -> $url"
+              Invoke-WebRequest $url -OutFile ff.bin.gz -TimeoutSec 300
+              $in = [IO.File]::OpenRead('ff.bin.gz'); $out = [IO.File]::Create('ffmpeg.exe')
+              $g = New-Object IO.Compression.GzipStream($in, [IO.Compression.CompressionMode]::Decompress)
+              $g.CopyTo($out); $g.Dispose(); $out.Dispose(); $in.Dispose()
+              $done = $true
             } catch { Write-Host "ffmpeg-static 失败: $($_.Exception.Message)" }
           }
           if (-not $done) { throw '所有 ffmpeg 来源都失败了' }
@@ -116,10 +112,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ver = '${{ github.ref_name }}' -replace '^v',''
           $name = "LateTV-$ver-${{ matrix.tag }}"
+          # 防御式校验：缺哪个文件直接报名字，不再笼统 exit 1
+          foreach ($f in 'latetv.exe','N_m3u8DL-RE.exe','ffmpeg.exe','latetv.json','tasks.example.json','README.md','LICENSE') {
+            if (-not (Test-Path $f)) { throw "Package 缺少文件: $f" }
+          }
+          if (-not (Test-Path templates)) { throw "Package 缺少目录: templates/" }
+          if (-not (Test-Path static)) { throw "Package 缺少目录: static/" }
           New-Item -ItemType Directory -Path "pack/$name" -Force | Out-Null
           Copy-Item latetv.exe,N_m3u8DL-RE.exe,ffmpeg.exe,latetv.json,tasks.example.json,README.md,LICENSE "pack/$name/"
           Copy-Item templates,static -Destination "pack/$name" -Recurse
-          Compress-Archive -Path "pack/$name" -DestinationPath "$name.zip"
+          Compress-Archive -Path "pack/$name" -DestinationPath "$name.zip" -Force
           Write-Host "产物: $name.zip"
 
       - name: Upload build artifact
