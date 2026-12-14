@@ -43,11 +43,12 @@ jobs:
         run: docker rm -f latetv-test >/dev/null 2>&1 || true
 
       # 仅 v* 标签推送镜像到 GHCR（无需额外 PAT，用内置 GITHUB_TOKEN）
+      # 注意：GHCR 仓库名强制全小写，而仓库实际名是 LateTV，不能直接用 github.repository
       - name: Push to GHCR
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker tag latetv:ci ghcr.io/${{ github.repository }}:latest
-          docker tag latetv:ci ghcr.io/${{ github.repository }}:${GITHUB_REF_NAME#v}
-          docker push ghcr.io/${{ github.repository }}:latest
-          docker push ghcr.io/${{ github.repository }}:${GITHUB_REF_NAME#v}
+          docker tag latetv:ci ghcr.io/jamosnet/latetv:latest
+          docker tag latetv:ci ghcr.io/jamosnet/latetv:${GITHUB_REF_NAME#v}
+          docker push ghcr.io/jamosnet/latetv:latest
+          docker push ghcr.io/jamosnet/latetv:${GITHUB_REF_NAME#v}
