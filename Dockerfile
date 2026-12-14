@@ -1,10 +1,15 @@
 # LateTV 容器版：Python 3.8 + ffmpeg（apt）+ N_m3u8DL-RE（官方 linux-x64 构建）
+# 注：Python 3.8 官方镜像止于 bullseye，而 Debian 11 已 EOL——软件源指向归档站
 FROM python:3.8-slim-bullseye
 
 # 下载器版本与 Windows zip 打包保持一致，升级只改这一个 URL
 ARG DLRE_URL=https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.6.0-beta/N_m3u8DL-RE_v0.6.0-beta_linux-x64_20260629.tar.gz
 
-RUN apt-get update \
+RUN sed -i -e 's|deb.debian.org|archive.debian.org|g' \
+           -e 's|security.debian.org|archive.debian.org|g' \
+           -e '/bullseye-updates/d' /etc/apt/sources.list \
+    && printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99archive \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fL "$DLRE_URL" | tar -xz -C /usr/local/bin \
