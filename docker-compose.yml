@@ -9,6 +9,7 @@ services:
     # /restart 按钮依赖此策略：容器内进程退出后由 Docker 自动拉起
     restart: unless-stopped
     volumes:
-      # 整目录挂载，与 Windows 解压目录用法一致：latetv.json / tasks.json /
-      # hdd_cache / fhwstemp / fhwszw / exports / segments.db 全部落在宿主当前目录
-      - ./:/app
+      # 只挂数据目录（业界惯例）：tasks.json / latetv.json / segments.db /
+      # hdd_cache / fhwstemp / fhwszw / exports 全部落在宿主 ./data，
+      # 首次启动自动补缺配置，空目录直接可用；升级镜像数据不受影响
+      - ./data:/data

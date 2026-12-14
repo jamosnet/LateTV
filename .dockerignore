@@ -20,3 +20,5 @@ exports/
 *.bak
 tasks.json
 tasks.json.bak
+
+data/

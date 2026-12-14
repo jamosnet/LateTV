@@ -32,3 +32,6 @@ dist/
 build/
 *.spec
 screen/
+
+# 容器数据卷（宿主侧，含用户私有配置不入库）
+data/

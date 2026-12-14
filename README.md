@@ -117,11 +117,9 @@ start-latetv.bat
 
 ```bash
 mkdir latetv && cd latetv
-# 从仓库下载 docker-compose.yml 放到本目录（或手动创建），然后：
-docker compose pull && docker compose up -d
+# 从仓库下载 docker-compose.yml 放到本目录，然后：
+docker compose up -d
 ```
-
-> 镜像发布在 `ghcr.io/jamosnet/latetv`；若显示未授权，去 GitHub 仓库 Packages 页把镜像可见性改为 Public（首次发布后设置一次即可）。
 
 **方式二：从源码构建**
 
@@ -130,9 +128,11 @@ git clone https://github.com/jamosnet/LateTV.git && cd LateTV
 docker compose up -d --build
 ```
 
-打开 `http://IP:8000` 添加频道（配置、缓存、导出文件都在当前目录下）。
+打开 `http://IP:8000` 添加频道即可，**无需预先准备任何配置文件**——首次启动自动在数据目录生成 `tasks.json`（三频道示例）和 `latetv.json`（默认配置）。
 
-镜像自带 ffmpeg（apt）与官方 linux-x64 版 N_m3u8DL-RE，**同一份 latetv.json 双平台通用**（Windows 配的 `M3U8DL_EXE` 带 `.exe` 后缀时，容器内自动适配）。`docker-compose.yml` 把项目目录整体挂载进容器——latetv.json、tasks.json、hdd_cache、fhwstemp、fhwszw、exports、segments.db 全部落在宿主目录，`docker compose down` 不丢数据。网页"重启程序"按钮在容器里同样可用：进程退出后由 `restart: unless-stopped` 策略自动拉起。
+程序在镜像内，宿主 `./data` 目录只挂数据：tasks.json / latetv.json / segments.db / hdd_cache / fhwstemp / fhwszw / exports。配置改宿主文件或改网页效果相同；**升级只需 `docker compose pull && docker compose up -d`**，新代码随镜像生效，数据不动。镜像自带 ffmpeg（apt）与官方 linux-x64 版 N_m3u8DL-RE，同一份 latetv.json 双平台通用（Windows 配的 `M3U8DL_EXE` 带 `.exe` 后缀时，容器内自动适配）。网页"重启程序"按钮在容器里同样可用：进程退出后由 `restart: unless-stopped` 策略自动拉起。
+
+> 镜像发布在 `ghcr.io/jamosnet/latetv`；若显示未授权，去 GitHub 仓库 Packages 页把镜像可见性改为 Public（首次发布后设置一次即可）。
 
 ## 配置说明
 

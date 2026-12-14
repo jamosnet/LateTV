@@ -1,4 +1,5 @@
-# LateTV 容器版：Python 3.8 + ffmpeg（apt）+ N_m3u8DL-RE（官方 linux-x64 构建）
+# LateTV 容器版：程序装镜像内 /opt/latetv，数据卷挂 /data（LATETV_DATA_DIR）
+# 业界标准形态：升级镜像自动换新代码，数据卷不动；Windows 侧行为零变化
 # 注：Python 3.8 官方镜像止于 bullseye，而 Debian 11 已 EOL——软件源指向归档站
 FROM python:3.8-slim-bullseye
 
@@ -15,13 +16,17 @@ RUN sed -i -e 's|deb.debian.org|archive.debian.org|g' \
     && curl -fL "$DLRE_URL" | tar -xz -C /usr/local/bin \
     && chmod +x /usr/local/bin/N_m3u8DL-RE
 
-WORKDIR /app
+# 程序文件：镜像内固定位置，模板/静态资源/下载器都随镜像走
+WORKDIR /opt/latetv
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
-# git clone 构建场景没有私有 tasks.json，用示例三频道顶上
-RUN test -f tasks.json || cp tasks.example.json tasks.json
 
+ENV LATETV_DATA_DIR=/data
 EXPOSE 8000
-# 启动前兜底补 tasks.json（挂载空目录进来的场景）
-CMD ["sh", "-c", "[ -f tasks.json ] || cp tasks.example.json tasks.json; exec python latetv.py"]
+# 首次运行自动补缺配置：空数据卷直接可用，无需预备任何文件；
+# 数据卷已有文件一律不动（用户改过的配置永不丢失）
+CMD ["sh", "-c", "mkdir -p \"$LATETV_DATA_DIR\"; \
+      [ -f \"$LATETV_DATA_DIR/tasks.json\" ] || cp tasks.example.json \"$LATETV_DATA_DIR/tasks.json\"; \
+      [ -f \"$LATETV_DATA_DIR/latetv.json\" ] || cp latetv.json \"$LATETV_DATA_DIR/latetv.json\"; \
+      exec python latetv.py"]

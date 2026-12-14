@@ -54,9 +54,21 @@ app = Flask(__name__,
             template_folder=os.path.join(startup_directory, 'templates'),
             static_folder=os.path.join(startup_directory, 'static'))
 app.secret_key = os.urandom(24)  # flash 提示用（仅会话签名，与业务无关）
-DATA_FILE = 'tasks.json'
-CONFIG_FILE = 'latetv.json'
-DB_FILE = 'segments.db'
+
+# 数据目录：Windows 不设环境变量 → 默认=程序目录（zip 解压即用，配置/缓存/导出全在
+# 程序旁，一切可见可改，行为与历史版本完全一致）；容器设 LATETV_DATA_DIR=/data——
+# 程序在镜像里，卷只挂数据目录（业界标准形态），升级镜像自动换新代码、数据不动
+DATA_DIR = os.environ.get('LATETV_DATA_DIR') or startup_directory
+
+
+def data_path(p):
+    """数据文件路径解析：相对路径落数据目录（json/db/缓存/导出）；绝对路径原样"""
+    return p if os.path.isabs(p) else os.path.join(DATA_DIR, p)
+
+
+DATA_FILE = data_path('tasks.json')
+CONFIG_FILE = data_path('latetv.json')
+DB_FILE = data_path('segments.db')
 
 APP_VERSION = 'v0.1.2'            # 与 GitHub Release tag 对应，发版打标签时同步更新
 
@@ -73,8 +85,8 @@ M3U8DL_EXTRA_PARAM = ''
 M3U8DL_PROCESS_TIMEOUT = 650
 DOWNLOAD_FORCE = False            # 旧方案遗留，新方案不使用（保留键位兼容）
 TARGETDURATION_DECSEC = 0         # 预留配置，新方案不使用，保持不动
-RAMDISK_ROOT = 'fhwstemp'         # ramdisk 中转根目录（下载器 tmp-dir），相对路径按程序目录解析
-HDD_ROOT = 'hdd_cache'            # HDD 缓存根目录（每频道一个子目录 ch{频道号}），相对运行目录
+RAMDISK_ROOT = 'fhwstemp'         # ramdisk 中转根目录（下载器 tmp-dir），相对路径按数据目录解析
+HDD_ROOT = 'hdd_cache'            # HDD 缓存根目录（每频道一个子目录 ch{频道号}），相对数据目录
 SAVE_DIR = 'fhwszw'               # 下载器 save-dir（成品目录，直播录制中途只写 tmp-dir）
 TRANSFER_INTERVAL = 2.5           # ramdisk→HDD 搬运轮询间隔（秒）
 TRANSFER_WARN_MB = 300            # ramdisk 水位警戒线（MB）
@@ -1319,7 +1331,7 @@ def index():
     stats = {name: channel_runtime_stats(task, ts_task.get(name, {}).get('env'))
              for name, task in tasks.items()}
     glob = global_runtime_stats()
-    cfg = load_config(os.path.join(startup_directory, CONFIG_FILE))
+    cfg = load_config(CONFIG_FILE)
     return render_template('index.html', tasks=tasks, stats=stats, glob=glob,
                            cfg=cfg, url_port=url_port)
 
@@ -1339,7 +1351,7 @@ def log_data():
 @app.route('/save_config', methods=['POST'])
 def save_config():
     """界面写 latetv.json；运行中的程序仍用旧值，需手动重启生效"""
-    path = os.path.join(startup_directory, CONFIG_FILE)
+    path = CONFIG_FILE
     editable = {
         'PROXY_PORT': int, 'M3U8DL_EXE': str, 'M3U8DL_EXTRA_PARAM': str,
         'RAMDISK_ROOT': str, 'HDD_DIR': str, 'SAVE_DIR': str,
@@ -1390,7 +1402,7 @@ def save_task():
             channel = tasks[original_name]['channel']
         else:
             used = {t['channel'] for t in tasks.values()}
-            hdd_root = os.path.join(startup_directory, HDD_ROOT)
+            hdd_root = HDD_ROOT
             channel = 100
             while channel in used or os.path.isdir(os.path.join(hdd_root, f'ch{channel}')):
                 channel += 1
@@ -1724,9 +1736,9 @@ def api_export():
             pass
     # 空间预估：mp4 与 ts 总量相当，留 10% 容器余量 + 50MB 缓冲
     need = total * 1.1 + 50 * 1048576
-    out_dir = prog_path('exports')
+    out_dir = data_path('exports')
     try:
-        free = shutil.disk_usage(out_dir if os.path.isdir(out_dir) else startup_directory).free
+        free = shutil.disk_usage(out_dir if os.path.isdir(out_dir) else DATA_DIR).free
     except Exception:
         free = None
     if free is not None and free < need:
@@ -2045,7 +2057,7 @@ if __name__ == '__main__':
 
     # 单实例保护：Windows 下 Flask/SO_REUSEADDR 允许双绑同一端口，
     # 双实例会并行写 tasks.json 互相覆盖（配置损坏帮凶之一），起服务前先探活
-    config_file_path = os.path.join(startup_directory, CONFIG_FILE)
+    config_file_path = CONFIG_FILE
     if not os.path.exists(config_file_path):
         print(f"The {config_file_path} file does not exist.")
         sys.exit(0)
@@ -2076,9 +2088,9 @@ if __name__ == '__main__':
     DOWNLOAD_FORCE = config.get('DOWNLOAD_FORCE', False)      # 旧字段，兼容保留（不使用）
     M3U8DL_EXTRA_PARAM = config.get('M3U8DL_EXTRA_PARAM', '')
     TARGETDURATION_DECSEC = config.get('TARGETDURATION_DECSEC', 0)  # 预留，不使用
-    RAMDISK_ROOT = prog_path(config.get('RAMDISK_ROOT', 'fhwstemp'))
-    HDD_ROOT = prog_path(config.get('HDD_DIR', 'hdd_cache'))
-    SAVE_DIR = prog_path(config.get('SAVE_DIR', 'fhwszw'))   # 下载器 save-dir（成品目录）
+    RAMDISK_ROOT = data_path(config.get('RAMDISK_ROOT', 'fhwstemp'))
+    HDD_ROOT = data_path(config.get('HDD_DIR', 'hdd_cache'))
+    SAVE_DIR = data_path(config.get('SAVE_DIR', 'fhwszw'))   # 下载器 save-dir（成品目录）
     TRANSFER_INTERVAL = float(config.get('TRANSFER_INTERVAL', 2.5))
     TRANSFER_WARN_MB = float(config.get('TRANSFER_WARN_MB', 300))
     TRANSFER_CRITICAL_MB = float(config.get('TRANSFER_CRITICAL_MB', 800))
