@@ -111,6 +111,17 @@ start-latetv.bat
 
 播放地址：`http://你的IP:8000/频道号/m3u8`（如 `http://192.168.1.5:8000/101/m3u8`），粘贴进 VLC 即可观看。
 
+## 快速开始（Docker / Linux）
+
+```bash
+# 1. 克隆（或解压）项目后，在项目目录执行：
+docker compose up -d --build
+
+# 2. 浏览器打开 http://IP:8000 添加频道（配置、缓存、导出文件都在项目目录下）
+```
+
+镜像自带 ffmpeg（apt）与官方 linux-x64 版 N_m3u8DL-RE，**同一份 latetv.json 双平台通用**（Windows 配的 `M3U8DL_EXE` 带 `.exe` 后缀时，容器内自动适配）。`docker-compose.yml` 把项目目录整体挂载进容器——latetv.json、tasks.json、hdd_cache、fhwstemp、fhwszw、exports、segments.db 全部落在宿主目录，`docker compose down` 不丢数据。网页"重启程序"按钮在容器里同样可用：进程退出后由 `restart: unless-stopped` 策略自动拉起。
+
 ## 配置说明
 
 ### 频道配置（tasks.json，网页编辑即自动保存）

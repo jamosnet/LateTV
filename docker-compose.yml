@@ -1,0 +1,13 @@
+services:
+  latetv:
+    build: .
+    image: latetv:latest
+    container_name: latetv
+    ports:
+      - "8000:8000"
+    # /restart 按钮依赖此策略：容器内进程退出后由 Docker 自动拉起
+    restart: unless-stopped
+    volumes:
+      # 整目录挂载，与 Windows 解压目录用法一致：latetv.json / tasks.json /
+      # hdd_cache / fhwstemp / fhwszw / exports / segments.db 全部落在宿主当前目录
+      - ./:/app

@@ -68,7 +68,7 @@ def _inject_version():
 
 # ===== 全局配置（在 __main__ 中从配置文件覆盖）=====
 PROXY_PORT = 8000
-M3U8DL_EXE = 'N_m3u8DL-RE.exe'
+M3U8DL_EXE = 'N_m3u8DL-RE.exe' if os.name == 'nt' else 'N_m3u8DL-RE'   # Linux/容器用官方 linux 构建（PATH 可达）
 M3U8DL_EXTRA_PARAM = ''
 M3U8DL_PROCESS_TIMEOUT = 650
 DOWNLOAD_FORCE = False            # 旧方案遗留，新方案不使用（保留键位兼容）
@@ -878,9 +878,12 @@ def prog_path(p):
 
 def kill_process(proc):
     try:
-        os.system(f'taskkill /F /PID {proc.pid}')
+        if os.name == 'nt':
+            os.system(f'taskkill /F /PID {proc.pid}')
+        else:
+            proc.kill()   # POSIX（Linux/容器）：直接 SIGKILL
     except Exception as e:
-        print(f'taskkill 失败: {e}', ymd())
+        print(f'杀进程失败: {e}', ymd())
     time.sleep(3.5)
 
 
@@ -932,6 +935,20 @@ def clear_stale_files(state):
             pass
 
 
+def resolve_m3u8dl_path():
+    """下载器实际路径：优先程序目录，找不到回退 PATH（Linux/容器装在 /usr/local/bin）。
+    起录参数与并发计数必须用同一个解析结果，否则按 exe 路径数进程会数错。"""
+    exe = M3U8DL_EXE
+    if not os.path.isabs(exe):
+        cand = prog_path(exe)
+        if os.path.isfile(cand):
+            return cand
+        found = shutil.which(exe)
+        if found:
+            return found
+    return exe
+
+
 def build_record_command(state, best_stream, limit_sec):
     """构建起录参数列表（绝不走 shell：URL 带签名参数 &txSecret=..&txTime=.. 时，
     cmd 会把 & 当命令分隔符截断 URL，txTime 被当独立命令执行 → 403）"""
@@ -939,11 +956,7 @@ def build_record_command(state, best_stream, limit_sec):
     mm = (limit_sec % 3600) // 60
     ss = limit_sec % 60
     limit_str = f'{hh:02d}:{mm:02d}:{ss:02d}'
-    exe = M3U8DL_EXE
-    if not os.path.isabs(exe):
-        cand = prog_path(exe)
-        if os.path.isfile(cand):
-            exe = cand
+    exe = resolve_m3u8dl_path()
     args = [exe]
     if M3U8DL_EXTRA_PARAM:
         args += shlex.split(M3U8DL_EXTRA_PARAM)
@@ -960,7 +973,7 @@ def build_record_command(state, best_stream, limit_sec):
 
 def _count_record_procs():
     """统计当前在跑的下载器进程数（按 exe 绝对路径精确匹配，覆盖所有频道）"""
-    exe = os.path.normcase(os.path.join(startup_directory, M3U8DL_EXE))
+    exe = os.path.normcase(os.path.abspath(resolve_m3u8dl_path()))
     n = 0
     for proc in psutil.process_iter(['exe']):
         try:
@@ -1449,6 +1462,11 @@ def delete_task_ts_files(name):
 @app.route('/restart')
 def restart():
     _kill_all_recorders()   # 先结束录制进程，避免 taskkill 自己后留下孤儿下载器继续录
+    if os.name != 'nt':
+        # Linux/容器：直接退出，交给 Docker restart 策略（unless-stopped）拉起新进程
+        print('[重启] POSIX/容器环境：进程即将退出，由 Docker restart 策略拉起', ymd())
+        threading.Timer(1.0, os._exit, args=(3,)).start()
+        return "重启中...（容器将由 restart 策略自动拉起）"
     pid = os.getpid()
     exe_name = os.path.basename(sys.argv[0])
     exe_path = os.path.join(startup_directory, exe_name)
@@ -2033,7 +2051,10 @@ if __name__ == '__main__':
     config = load_config(config_file_path)
 
     PROXY_PORT = config.get('PROXY_PORT', 8000)
-    M3U8DL_EXE = config.get('M3U8DL_EXE', 'N_m3u8DL-RE.exe')
+    M3U8DL_EXE = config.get('M3U8DL_EXE', '') or ('N_m3u8DL-RE.exe' if os.name == 'nt' else 'N_m3u8DL-RE')
+    # 同一份 latetv.json 双平台通用：POSIX 下配了 .exe 且本地不存在时自动去掉后缀
+    if os.name != 'nt' and M3U8DL_EXE.endswith('.exe') and not os.path.isfile(prog_path(M3U8DL_EXE)):
+        M3U8DL_EXE = M3U8DL_EXE[:-4]
     M3U8DL_PROCESS_TIMEOUT = config.get('M3U8DL_PROCESS_TIMEOUT', 650)
     DOWNLOAD_FORCE = config.get('DOWNLOAD_FORCE', False)      # 旧字段，兼容保留（不使用）
     M3U8DL_EXTRA_PARAM = config.get('M3U8DL_EXTRA_PARAM', '')

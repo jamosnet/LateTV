@@ -1,0 +1,22 @@
+# 构建上下文瘦身：本地数据、密钥、大文件不进镜像
+venv/
+__pycache__/
+.git/
+.github/
+.workbuddy/
+参考素材/
+screen/
+docs/
+Logs/
+
+hdd_cache/
+fhwstemp/
+fhwszw/
+exports/
+
+*.db
+*.log
+*.exe
+*.bak
+tasks.json
+tasks.json.bak
