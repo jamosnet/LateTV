@@ -113,12 +113,24 @@ start-latetv.bat
 
 ## 快速开始（Docker / Linux）
 
-```bash
-# 1. 克隆（或解压）项目后，在项目目录执行：
-docker compose up -d --build
+**方式一：直接拉官方镜像（推荐）**
 
-# 2. 浏览器打开 http://IP:8000 添加频道（配置、缓存、导出文件都在项目目录下）
+```bash
+mkdir latetv && cd latetv
+# 从仓库下载 docker-compose.yml 放到本目录（或手动创建），然后：
+docker compose pull && docker compose up -d
 ```
+
+> 镜像发布在 `ghcr.io/jamosnet/latetv`；若显示未授权，去 GitHub 仓库 Packages 页把镜像可见性改为 Public（首次发布后设置一次即可）。
+
+**方式二：从源码构建**
+
+```bash
+git clone https://github.com/jamosnet/LateTV.git && cd LateTV
+docker compose up -d --build
+```
+
+打开 `http://IP:8000` 添加频道（配置、缓存、导出文件都在当前目录下）。
 
 镜像自带 ffmpeg（apt）与官方 linux-x64 版 N_m3u8DL-RE，**同一份 latetv.json 双平台通用**（Windows 配的 `M3U8DL_EXE` 带 `.exe` 后缀时，容器内自动适配）。`docker-compose.yml` 把项目目录整体挂载进容器——latetv.json、tasks.json、hdd_cache、fhwstemp、fhwszw、exports、segments.db 全部落在宿主目录，`docker compose down` 不丢数据。网页"重启程序"按钮在容器里同样可用：进程退出后由 `restart: unless-stopped` 策略自动拉起。
 

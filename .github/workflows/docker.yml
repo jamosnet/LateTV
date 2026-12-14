@@ -1,0 +1,53 @@
+# 容器镜像构建：v* 标签触发（与 Windows zip 发布同批），推 GHCR；
+# workflow_dispatch 手动触发只做构建 + 冒烟测试验证，不推送
+name: Build Docker Image
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 构建镜像（runner 自带 docker，无需额外 setup）
+      - name: Build image
+        run: docker build -t latetv:ci .
+
+      # 冒烟测试：挂载 workspace（与 compose 的 ./:/app 同场景），
+      # 等网页起来返回 200 才算过；失败时打日志
+      - name: Smoke test
+        run: |
+          docker run -d --name latetv-test -p 8000:8000 -v "$PWD:/app" latetv:ci
+          ok=0
+          for i in $(seq 1 30); do
+            sleep 2
+            if curl -sf http://localhost:8000/ >/dev/null; then ok=1; break; fi
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::容器冒烟测试失败：网页 60 秒内未就绪"
+            docker logs latetv-test 2>&1 | tail -50 | sed 's/^/  /'
+            exit 1
+          fi
+          curl -s http://localhost:8000/ | head -3
+
+      - name: Cleanup test container
+        if: always()
+        run: docker rm -f latetv-test >/dev/null 2>&1 || true
+
+      # 仅 v* 标签推送镜像到 GHCR（无需额外 PAT，用内置 GITHUB_TOKEN）
+      - name: Push to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag latetv:ci ghcr.io/${{ github.repository }}:latest
+          docker tag latetv:ci ghcr.io/${{ github.repository }}:${GITHUB_REF_NAME#v}
+          docker push ghcr.io/${{ github.repository }}:latest
+          docker push ghcr.io/${{ github.repository }}:${GITHUB_REF_NAME#v}

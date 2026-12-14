@@ -1,7 +1,8 @@
 services:
   latetv:
     build: .
-    image: latetv:latest
+    # 有网时可直接 pull 官方镜像；本地 build 会以同名覆盖
+    image: ghcr.io/jamosnet/latetv:latest
     container_name: latetv
     ports:
       - "8000:8000"
