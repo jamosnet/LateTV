@@ -70,7 +70,7 @@ DATA_FILE = data_path('tasks.json')
 CONFIG_FILE = data_path('latetv.json')
 DB_FILE = data_path('segments.db')
 
-APP_VERSION = 'v0.1.2'            # 与 GitHub Release tag 对应，发版打标签时同步更新
+APP_VERSION = 'v0.1.3'            # 与 GitHub Release tag 对应，发版打标签时同步更新
 
 
 @app.context_processor
@@ -1099,8 +1099,20 @@ def recorder_loop(state):
                                 print(f'[录制] {state.name} ch{state.channel} 起录，窗口剩余 {remaining:.0f}s，'
                                       f'limit={limit}s，槽位 {in_slot + 1}/{MAX_RECORD_PROCS}', ymd())
                                 print(' '.join(args))
-                                # 参数列表直接 Popen（不走 shell）：URL 含 & ? 等特殊字符原样传给下载器
-                                subprocess.Popen(args, cwd=startup_directory)
+                                # 参数列表直接 Popen（不走 shell）：URL 含 & ? 等特殊字符原样传给下载器。
+                                # 录制进程降优先级：起录高峰不与桌面/网页服务抢 CPU 与磁盘 IO，
+                                # 低配机（如 Q8400）多频道同时起录时整机不再卡死
+                                _pop_kwargs = {}
+                                if os.name == 'nt':
+                                    _pop_kwargs['creationflags'] = subprocess.BELOW_NORMAL_PRIORITY_CLASS
+                                _rec_proc = subprocess.Popen(args, cwd=startup_directory, **_pop_kwargs)
+                                if os.name != 'nt':
+                                    # POSIX 侧等价处理；preexec_fn 在多线程程序里不安全，
+                                    # 改为进程起来后立刻用 psutil 调 nice（失败无害，进程可能已退出）
+                                    try:
+                                        psutil.Process(_rec_proc.pid).nice(10)
+                                    except Exception:
+                                        pass
                                 state.proc_started = time.time()
                                 state.proc_limit = limit
                                 state.last_launch_ts = time.time()
