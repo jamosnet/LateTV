@@ -58,7 +58,7 @@ DATA_FILE = 'tasks.json'
 CONFIG_FILE = 'latetv.json'
 DB_FILE = 'segments.db'
 
-APP_VERSION = 'v0.1.1'            # 与 GitHub Release tag 对应，发版打标签时同步更新
+APP_VERSION = 'v0.1.2'            # 与 GitHub Release tag 对应，发版打标签时同步更新
 
 
 @app.context_processor
@@ -90,6 +90,9 @@ FREE_MIN_GB = 5                   # HDD 卷空闲绝对值下限 GB（兜底收�
                                   # 才 0.6%），百分比线会误伤；绝对量才是"还能装多少"的真实度量
 MAX_RECORD_PROCS = 6              # 全局录制并发上限：同时最多 N 个下载器进程，其余频道本轮不起录
                                   # 不排队——窗口过了自然放弃，窗口还剩几分钟则起录剩余时长
+slot_lock = threading.Lock()      # 槽位锁：把"数槽位→起进程"变成原子动作。各频道线程在窗口
+                                  # 整点同时对齐醒来，若数槽和起进程之间隔着取流网络请求，
+                                  # 大家都会数到"没满"然后各自起录（实测 6 上限跑出 9 个）
 TRANSFER_BATCH_HDD_MIN = 100      # HDD 单频道分片达到该数后进入攒批模式（低于该数逐片快转）
 TRANSFER_BATCH_AGE_SEC = 180      # 攒批模式：ramdisk 最老就绪分片超过该秒数才批量转移（默认攒 3 分钟）
 SHRINK_RESERVE = 60               # 兜底收缩时每频道至少保留的最新片数（均匀降级，不清空任何频道）
@@ -937,7 +940,7 @@ def clear_stale_files(state):
 
 def resolve_m3u8dl_path():
     """下载器实际路径：优先程序目录，找不到回退 PATH（Linux/容器装在 /usr/local/bin）。
-    起录参数与并发计数必须用同一个解析结果，否则按 exe 路径数进程会数错。"""
+    供起录参数使用；并发计数按进程名匹配，不依赖此路径。"""
     exe = M3U8DL_EXE
     if not os.path.isabs(exe):
         cand = prog_path(exe)
@@ -972,12 +975,14 @@ def build_record_command(state, best_stream, limit_sec):
 
 
 def _count_record_procs():
-    """统计当前在跑的下载器进程数（按 exe 绝对路径精确匹配，覆盖所有频道）"""
-    exe = os.path.normcase(os.path.abspath(resolve_m3u8dl_path()))
+    """统计当前在跑的下载器进程数（按进程名匹配，与 find_m3u8dl_process 同款逻辑）。
+    不按 exe 全路径匹配：Windows 下 psutil 报告的路径可能因映射盘/短路径形态与
+    本地路径不等（数出来恒偏少 → 上限失效），进程名匹配天然免疫。"""
+    name = os.path.basename(M3U8DL_EXE).lower()
     n = 0
-    for proc in psutil.process_iter(['exe']):
+    for proc in psutil.process_iter(['name']):
         try:
-            if proc.info['exe'] and os.path.normcase(proc.info['exe']) == exe:
+            if proc.info['name'] and proc.info['name'].lower() == name:
                 n += 1
         except Exception:
             continue
@@ -1037,9 +1042,20 @@ def recorder_loop(state):
                 state.proc_started = 0
                 state.proc_limit = 0
                 if in_win and remaining >= 30:
-                    # 全局并发上限：同时最多 MAX_RECORD_PROCS 个下载器进程；
-                    # 槽满本轮不起录（不排队）：下轮再看，窗口过了自然放弃，
-                    # 窗口还剩几分钟则起录剩余时长（limit=remaining 天然支持）
+                    # 快速失败退避（先于取流：便宜，且源故障时省一次无谓网络请求）：
+                    # 上次起录后不足 QUICK_FAIL_SEC 就死了 = 源站故障，
+                    # 指数退避后再试，避免死源每 ~10s 无限重启刷进程
+                    if state.last_launch_ts and now - state.last_launch_ts < QUICK_FAIL_SEC:
+                        state.fail_count += 1
+                        backoff = min(BACKOFF_BASE_SEC * (2 ** min(state.fail_count - 1, 5)),
+                                      BACKOFF_MAX_SEC)
+                        print(f'[录制] {state.name} ch{state.channel} 上次起录 '
+                              f'{now - state.last_launch_ts:.0f}s 即退出（连续第 {state.fail_count} 次失败），'
+                              f'退避 {backoff:.0f}s 后重试', ymd())
+                        state.last_launch_ts = 0
+                        sleep_intervals(backoff)
+                        continue
+                    # 粗判（不持锁）：明显满槽直接让位，省一次取流网络请求；不作数，权威判定在锁内
                     running = _count_record_procs()
                     if running >= MAX_RECORD_PROCS:
                         if time.time() - state.last_slot_log > 120:
@@ -1047,19 +1063,7 @@ def recorder_loop(state):
                                   f'录制进程在跑，本频道本轮让位（窗口剩 {remaining:.0f}s，到点未轮到即放弃）', ymd())
                             state.last_slot_log = time.time()
                     else:
-                        # 快速失败退避：上次起录后不足 QUICK_FAIL_SEC 就死了 = 源站故障，
-                        # 指数退避后再试，避免死源每 ~10s 无限重启刷进程
-                        if state.last_launch_ts and now - state.last_launch_ts < QUICK_FAIL_SEC:
-                            state.fail_count += 1
-                            backoff = min(BACKOFF_BASE_SEC * (2 ** min(state.fail_count - 1, 5)),
-                                          BACKOFF_MAX_SEC)
-                            print(f'[录制] {state.name} ch{state.channel} 上次起录 '
-                                  f'{now - state.last_launch_ts:.0f}s 即退出（连续第 {state.fail_count} 次失败），'
-                                  f'退避 {backoff:.0f}s 后重试', ymd())
-                            state.last_launch_ts = 0
-                            sleep_intervals(backoff)
-                            continue
-                        # 窗口内、有槽位、无进程 → 起录；limit = 窗口剩余时长，到点优雅自退
+                        # 窗口内、无进程 → 取流（锁外：网络请求秒级，不持锁等网络）
                         clear_stale_files(state)
                         best_stream = state.task['url']
                         try:
@@ -1068,15 +1072,28 @@ def recorder_loop(state):
                             print(f'get_best_stream_url Error: {e}')
                         limit = int(remaining)
                         args = build_record_command(state, best_stream, limit)
-                        print(f'[录制] {state.name} ch{state.channel} 起录，窗口剩余 {remaining:.0f}s，limit={limit}s', ymd())
-                        print(' '.join(args))
-                        # 参数列表直接 Popen（不走 shell）：URL 含 & ? 等特殊字符原样传给下载器
-                        subprocess.Popen(args, cwd=startup_directory)
-                        state.proc_started = time.time()
-                        state.proc_limit = limit
-                        state.last_launch_ts = time.time()
-                        state.last_prod_ts = time.time()   # 起录即视为产出起点
-                        state.last_cpu_total = None
+                        # 锁内重数是唯一权威判定：起进程也在锁内，进程创建是同步的
+                        # （CreateProcess 返回时已进系统进程表），后进锁的线程必然数到
+                        # 先前已起的进程 → 同一时刻只有一个线程能"数槽+起进程"，超发不可能
+                        with slot_lock:
+                            in_slot = _count_record_procs()
+                            if in_slot >= MAX_RECORD_PROCS:
+                                if time.time() - state.last_slot_log > 120:
+                                    print(f'[录制] {state.name} ch{state.channel} 已有 {in_slot}/{MAX_RECORD_PROCS} 个'
+                                          f'录制进程在跑，本频道本轮让位（窗口剩 {remaining:.0f}s，到点未轮到即放弃）', ymd())
+                                    state.last_slot_log = time.time()
+                            else:
+                                # limit = 窗口剩余时长，到点优雅自退
+                                print(f'[录制] {state.name} ch{state.channel} 起录，窗口剩余 {remaining:.0f}s，'
+                                      f'limit={limit}s，槽位 {in_slot + 1}/{MAX_RECORD_PROCS}', ymd())
+                                print(' '.join(args))
+                                # 参数列表直接 Popen（不走 shell）：URL 含 & ? 等特殊字符原样传给下载器
+                                subprocess.Popen(args, cwd=startup_directory)
+                                state.proc_started = time.time()
+                                state.proc_limit = limit
+                                state.last_launch_ts = time.time()
+                                state.last_prod_ts = time.time()   # 起录即视为产出起点
+                                state.last_cpu_total = None
                         time.sleep(5.5)
         except Exception as e:
             print(f'[录制] {state.name} 发生错误: {e}', ymd())
