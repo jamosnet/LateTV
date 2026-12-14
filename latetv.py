@@ -58,6 +58,14 @@ DATA_FILE = 'tasks.json'
 CONFIG_FILE = 'latetv.json'
 DB_FILE = 'segments.db'
 
+APP_VERSION = 'v0.1.1'            # 与 GitHub Release tag 对应，发版打标签时同步更新
+
+
+@app.context_processor
+def _inject_version():
+    """所有模板自动拿到 APP_VERSION（页脚展示，单一来源）"""
+    return {'APP_VERSION': APP_VERSION}
+
 # ===== 全局配置（在 __main__ 中从配置文件覆盖）=====
 PROXY_PORT = 8000
 M3U8DL_EXE = 'N_m3u8DL-RE.exe'
@@ -77,7 +85,7 @@ CLEANUP_INTERVAL = 10             # 清理巡检间隔（秒）
 RECONCILE_INTERVAL = 600          # 索引对账间隔（秒）
 THREAD_COUNT_DEFAULT = 4          # 单频道下载进程线程数默认值
 KEEP_HOURS_DEFAULT = 4            # 单频道 HDD 保留时长默认值（小时）
-FREE_MIN_GB = 50                  # HDD 卷空闲绝对值下限 GB（兜底收缩触发线，低于则删最旧）
+FREE_MIN_GB = 5                   # HDD 卷空闲绝对值下限 GB（兜底收缩触发线，低于则删最旧）
                                   # 用绝对 GB 不用百分比：4T/16T 大盘百分比天然很低（100G 在 16T 上
                                   # 才 0.6%），百分比线会误伤；绝对量才是"还能装多少"的真实度量
 MAX_RECORD_PROCS = 6              # 全局录制并发上限：同时最多 N 个下载器进程，其余频道本轮不起录
@@ -2040,7 +2048,7 @@ if __name__ == '__main__':
     PLAY_BUFF_KEEP = int(config.get('PLAY_BUFF_KEEP', 10))
     THREAD_COUNT_DEFAULT = int(config.get('THREAD_COUNT_DEFAULT', 4))
     KEEP_HOURS_DEFAULT = float(config.get('KEEP_HOURS_DEFAULT', 4))
-    FREE_MIN_GB = float(config.get('FREE_MIN_GB', 50))
+    FREE_MIN_GB = float(config.get('FREE_MIN_GB', 5))
     MAX_RECORD_PROCS = int(config.get('MAX_RECORD_PROCS', 6))
     TRANSFER_BATCH_HDD_MIN = int(config.get('TRANSFER_BATCH_HDD_MIN', 100))
     TRANSFER_BATCH_AGE_SEC = int(config.get('TRANSFER_BATCH_AGE_SEC', 180))

@@ -122,7 +122,7 @@ start-latetv.bat
 | `MAX_RECORD_PROCS` | 全局同时录制进程上限（默认 6）。每个下载器进程约占 60~120MB 内存，按机器性能调 |
 | `PLAY_BUFF_KEEP` | 点播中删除播放头前内容时保留的缓冲片数（默认 10） |
 | `WATCH_INTERVAL` | 多少秒无点播请求算"没人看"（默认 120） |
-| `FREE_MIN_GB` | HDD 空闲绝对值下限（默认 50GB）。低于该值时强制收缩非点播频道删最旧分片，删到空闲回升至下限 +10GB 为止；每频道保留最新 `SHRINK_RESERVE` 片不清空。真机请按盘大小调整——建议至少留出 2 倍单频道缓存余量 |
+| `FREE_MIN_GB` | HDD 空闲绝对值下限（默认 5GB）。低于该值时强制收缩非点播频道删最旧分片，删到空闲回升至下限 +10GB 为止；每频道保留最新 `SHRINK_RESERVE` 片不清空。真机请按盘大小调整——建议至少留出 2 倍单频道缓存余量 |
 | `QUICK_FAIL_SEC` / `BACKOFF_BASE_SEC` / `BACKOFF_MAX_SEC` | 起录快速失败判定与指数退避（默认 60s / 15s / 300s） |
 | `WRAP_CONFIRM_COUNT` | 序号回绕确认阈值（默认 200，含义见下方说明） |
 | `M3U8DL_EXTRA_PARAM` | 下载器附加参数（高级，不懂不要改） |
