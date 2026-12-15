@@ -12,7 +12,10 @@
             overflow-y: auto; border-right: 1px solid #dee2e6; background: #f8f9fa;
         }
         .review-right { height: calc(100vh - 56px); display: flex; flex-direction: column; background: #111;
-                        min-width: 0; }
+                        /* flex-basis 必须归零：basis=auto 时视频元数据一加载（1920 宽）右侧起算宽度
+                           暴涨，flex 收缩分配把左侧 380px 挤窄——这就是点列表"变宽又变回去"的根因。
+                           min-width:0 只挡最小值挡不住 basis；basis=0% 后右侧宽度恒等于容器-左侧 */
+                        min-width: 0; flex: 1 1 0%; }
         #reviewVideo { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #000; }
         .seg-group-title {
             position: sticky; top: 0; z-index: 1; background: #e9ecef;
@@ -52,7 +55,7 @@
     <div class="review-left" id="segList"></div>
 
     <!-- 右侧：播放器 + 操作条 -->
-    <div class="review-right flex-grow-1">
+    <div class="review-right">
         <video id="reviewVideo" controls autoplay></video>
         <div class="trim-bar">
             <span class="cur">当前片：<b id="curSeq">-</b>（<span id="curTime">-</span>）</span>

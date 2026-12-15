@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from collections import deque
 from urllib.parse import quote, urljoin
 import re
+import random
 from werkzeug.routing import BaseConverter
 import psutil
 import signal
@@ -70,7 +71,7 @@ DATA_FILE = data_path('tasks.json')
 CONFIG_FILE = data_path('latetv.json')
 DB_FILE = data_path('segments.db')
 
-APP_VERSION = 'v0.1.3'            # 与 GitHub Release tag 对应，发版打标签时同步更新
+APP_VERSION = 'v0.1.4'            # 与 GitHub Release tag 对应，发版打标签时同步更新
 
 
 @app.context_processor
@@ -107,6 +108,7 @@ slot_lock = threading.Lock()      # 槽位锁：把"数槽位→起进程"变成
                                   # 大家都会数到"没满"然后各自起录（实测 6 上限跑出 9 个）
 TRANSFER_BATCH_HDD_MIN = 100      # HDD 单频道分片达到该数后进入攒批模式（低于该数逐片快转）
 TRANSFER_BATCH_AGE_SEC = 180      # 攒批模式：ramdisk 最老就绪分片超过该秒数才批量转移（默认攒 3 分钟）
+RAMDISK_MIN_FREE_MB = 100         # 攒批兜底：ramdisk 剩余低于该值立即转移（原设计 a 补充，1G 盘按此永不写满）
 SHRINK_RESERVE = 60               # 兜底收缩时每频道至少保留的最新片数（均匀降级，不清空任何频道）
 KILL_GRACE_SEC = 90               # 窗口结束后进程仍未退出的强制杀宽限（秒）
 STUCK_KILL_SEC = 40               # 卡住检测：N 秒无新文件
@@ -385,6 +387,8 @@ class ChannelState:
         self.last_launch_ts = 0.0         # 最近一次起录时刻（0=从未起录，不参与退避判定）
         self.wrap_quarantine = {}         # 疑似回绕隔离区：fid -> fname（未入库、不服务、不删旧分片）
         self.last_slot_log = 0.0          # 并发槽位让位日志的节流时间戳
+        self.start_after_ts = 0.0         # 本窗口首次起录的抖动截止时刻（错峰起录）
+        self.prev_in_win = False          # 上一轮循环的窗口状态（用于检测新窗口开始）
         self.wrap_quarantine_dir = os.path.join(HDD_ROOT, f'quarantine_ch{self.channel}')
         try:
             os.makedirs(self.hdd_dir, exist_ok=True)
@@ -510,9 +514,21 @@ def transfer_loop():
     print('[搬运] 线程启动', ymd())
     prev_sizes = {}  # channel -> {fname: size}，用于"两次轮询大小一致"判定
     last_wm_log = 0.0
+    last_low_log = 0.0   # 低水位兜底日志的节流时间戳
     while not exit_flag:
         try:
             total = 0
+            # 攒批兜底（原设计 a 补充）：ramdisk 剩余不足 → 本轮跳过攒批立即转移。
+            # 攒批正常会攒到 180s 产量（6 频道约 1GB），盘小时必然写满 → 下载器写盘
+            # 失败 fail-fast 硬崩（conhost 弹窗）。低水位兜底保证 1G 盘也永不满
+            ramdisk_low = False
+            try:
+                ramdisk_low = shutil.disk_usage(RAMDISK_ROOT).free < RAMDISK_MIN_FREE_MB * 1024 * 1024
+            except Exception:
+                pass                          # 盘不可访问时按正常攒批处理，不阻塞搬运
+            if ramdisk_low and time.time() - last_low_log > 60:
+                print(f'[搬运] ramdisk 剩余不足 {RAMDISK_MIN_FREE_MB}MB，跳过攒批立即转移', ymd())
+                last_low_log = time.time()
             for state in list(states.values()):
                 wdir = state.watch_dir()
                 if not os.path.isdir(wdir):
@@ -545,8 +561,9 @@ def transfer_loop():
                 candidates.sort(key=lambda x: int(re.search(r'\d+', x[0]).group()))
                 # 攒批模式：HDD 分片充足（>= TRANSFER_BATCH_HDD_MIN）时，ramdisk 最老就绪分片
                 # 存放超过 TRANSFER_BATCH_AGE_SEC 才批量转移——降低 HDD 频繁小写入；
-                # HDD 分片不足时维持逐片快转（保证开播有货）
-                if candidates and len(state.ids) >= TRANSFER_BATCH_HDD_MIN:
+                # HDD 分片不足时维持逐片快转（保证开播有货）；
+                # ramdisk 低水位时无视攒批时限立即搬（兜底优先于省盘）
+                if candidates and not ramdisk_low and len(state.ids) >= TRANSFER_BATCH_HDD_MIN:
                     oldest = min(mtime for _, _, mtime in candidates)
                     if time.time() - oldest < TRANSFER_BATCH_AGE_SEC:
                         candidates = []   # 未到攒批时限，本轮不搬（下轮 2.5s 后再看）
@@ -1011,6 +1028,11 @@ def recorder_loop(state):
             in_win, remaining = window_state(state.windows)
             proc, elapsed = find_m3u8dl_process(state.channel)
             now = time.time()
+            # 新窗口开始检测：首次起录加 0~30s 随机抖动错峰——整点多频道齐醒瞬时
+            # 连发取流，易触发源站对同 IP 并发连接的限速（403 / 清单刷新超时）
+            if in_win and not state.prev_in_win:
+                state.start_after_ts = now + random.uniform(0, 30)
+            state.prev_in_win = in_win
             if proc:
                 if not state.proc_started:
                     state.proc_started = now - elapsed
@@ -1051,6 +1073,11 @@ def recorder_loop(state):
                         state.proc_started = 0
                         state.proc_limit = 0
             else:
+                # 进程消失：补退出日志（此前完全静默，"死→补位"闭环不可见）。
+                # 存活不足 QUICK_FAIL_SEC 的快速失败由下方退避日志负责，避免重复
+                if state.proc_started and now - state.proc_started >= QUICK_FAIL_SEC:
+                    print(f'[录制] {state.name} ch{state.channel} 录制进程退出'
+                          f'（本次存活 {(now - state.proc_started) / 60:.1f} 分钟），槽位释放', ymd())
                 state.proc_started = 0
                 state.proc_limit = 0
                 if in_win and remaining >= 30:
@@ -1066,6 +1093,10 @@ def recorder_loop(state):
                               f'退避 {backoff:.0f}s 后重试', ymd())
                         state.last_launch_ts = 0
                         sleep_intervals(backoff)
+                        continue
+                    # 起录抖动等待：只延迟新窗口的首次起录（补位时该时刻早已过期，不受影响）
+                    if now < state.start_after_ts:
+                        time.sleep(5.5)
                         continue
                     # 粗判（不持锁）：明显满槽直接让位，省一次取流网络请求；不作数，权威判定在锁内
                     running = _count_record_procs()
@@ -1270,7 +1301,12 @@ def channel_runtime_stats(task, state):
             st['badge_cls'] = 'warning'
             st['detail'] = f'源故障，最多等 {BACKOFF_MAX_SEC}s 后重试'
         else:
-            st['badge'], st['badge_cls'] = '起录中', 'warning'
+            running = _count_record_procs()
+            if running >= MAX_RECORD_PROCS:
+                st['badge'], st['badge_cls'] = '等待槽位', 'info'
+                st['detail'] = f'并发已满（{running}/{MAX_RECORD_PROCS}），有进程退出即补位'
+            else:
+                st['badge'], st['badge_cls'] = '起录中', 'warning'
     else:
         st['badge'], st['badge_cls'] = '窗口外', 'secondary'
         nxt = next_window_text(state.windows)
@@ -2062,6 +2098,10 @@ def _console_close_handler(event_type):
 if os.name == 'nt':
     _handler_ref = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(_console_close_handler)
     ctypes.windll.kernel32.SetConsoleCtrlHandler(_handler_ref, True)
+    # 只压制自家进程树的 WER 崩溃弹窗：错误模式位被子进程继承（N_m3u8DL-RE 及其
+    # conhost 同样生效），下载器 fail-fast 硬崩不再弹"系统错误"框——死因自有我们的
+    # 退出日志记录。全系统其他程序的弹窗不受影响；POSIX/容器本无此弹窗，跳过
+    ctypes.windll.kernel32.SetErrorMode(0x0002)   # SEM_NOGPFAULTERRORBOX
 
 
 if __name__ == '__main__':
