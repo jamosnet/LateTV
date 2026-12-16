@@ -8,7 +8,8 @@
     <style>
         body { overflow: hidden; }
         .review-left {
-            width: 380px; min-width: 260px; height: calc(100vh - 56px);
+            /* 260px = 旧版被 flex 挤压后用户实际看到的窄列宽度，钉死恒定不跳 */
+            width: 260px; height: calc(100vh - 56px);
             overflow-y: auto; border-right: 1px solid #dee2e6; background: #f8f9fa;
         }
         .review-right { height: calc(100vh - 56px); display: flex; flex-direction: column; background: #111;
@@ -59,7 +60,7 @@
         <video id="reviewVideo" controls autoplay></video>
         <div class="trim-bar">
             <span class="cur">当前片：<b id="curSeq">-</b>（<span id="curTime">-</span>）</span>
-            <button class="btn btn-warning btn-sm" onclick="openHead()">掐头：保留从当前片开始</button>
+            <button class="btn btn-warning btn-sm" onclick="openHead()">掐头：删除早于当前片的</button>
             <button class="btn btn-danger btn-sm" onclick="openRange()">区间删除 / 导出 MP4</button>
             <button class="btn btn-outline-light btn-sm" onclick="locateCur()" title="左侧列表跳到正在播放的分片">📍 定位当前片</button>
             <span class="small text-muted ms-auto">进度条只是粗定位，精确到片请点左侧列表</span>
@@ -142,7 +143,7 @@
 <script src="{{ url_for('static', filename='hls.min.js') }}"></script>
 <script>
     const CH = {{ task.channel }};
-    const TD = {{ task.TARGETDURATION }};
+    const TD = {{ task.td() }};
     let segs = [];              // [{id, t, s}] 升序
     let segMap = {};            // id -> {t, s, idx}
     let curId = 0;              // 当前播放分片 id
@@ -160,10 +161,17 @@
     // 导出
     let exportJob = null;
     let exportTimer = null;
+    // 时间统一带月日：录制跨度两天（跨零点窗口）时分不清今天还是昨天
     const fmtT = t => { const d = new Date(t * 1000);
         return isNaN(t) || !t ? '??:??:??' :
+            `${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ` +
             `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`; };
     const fmtMB = s => s >= 1048576 ? (s/1048576).toFixed(1) + ' MB' : Math.round(s/1024) + ' KB';
+
+    // 列表行内的短时刻（月日由组标题携带，行内不重复）
+    const fmtTShort = t => { const d = new Date(t * 1000);
+        return isNaN(t) || !t ? '??:??:??' :
+            `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`; };
 
     // ---- 加载分片列表并渲染（按分钟分组，滚动增量加载）----
     function loadSegments() {
@@ -183,7 +191,8 @@
         let cur = null;
         for (const s of segs) {
             const d = new Date(s.t * 1000);
-            const key = s.t ? `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}` : '未知时间';
+            const key = s.t ? `${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ` +
+                    `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}` : '未知时间';
             if (!cur || cur.key !== key) { cur = { key, items: [] }; groups.push(cur); }
             cur.items.push(s);
         }
@@ -204,7 +213,7 @@
                 const row = document.createElement('div');
                 row.className = 'seg-item' + (pickMarks[s.id] ? ' pick-mark' : '');
                 row.dataset.id = s.id;
-                row.innerHTML = `<span>${fmtT(s.t)}</span><span class="seg-id">id ${s.id} · ${fmtMB(s.s)}</span>`;
+                row.innerHTML = `<span>${fmtTShort(s.t)}</span><span class="seg-id">id ${s.id} · ${fmtMB(s.s)}</span>`;
                 row.onclick = () => onRowClick(s.id);
                 frag.appendChild(row);
             }
@@ -284,7 +293,7 @@
         $('#headSec').show(); $('#rangeSec').hide();
         $('#btnDel').show(); $('#btnRangeDel').hide(); $('#btnExport').hide();
         $('#exportBox').hide();
-        $('#opTitle').text('掐头：保留从基准片开始');
+        $('#opTitle').text('掐头：删除早于基准片的');
         refreshHead();
         getModal().show();
     }

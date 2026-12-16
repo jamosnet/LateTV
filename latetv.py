@@ -13,6 +13,7 @@ LateTV v5 —— 预录式长缓存直播回看代理
 """
 from flask import Flask, render_template, request, redirect, url_for, Response, send_from_directory, flash
 import json
+import math
 import os
 import sys
 import threading
@@ -71,7 +72,7 @@ DATA_FILE = data_path('tasks.json')
 CONFIG_FILE = data_path('latetv.json')
 DB_FILE = data_path('segments.db')
 
-APP_VERSION = 'v0.1.4'            # 与 GitHub Release tag 对应，发版打标签时同步更新
+APP_VERSION = 'v0.1.5'            # 与 GitHub Release tag 对应，发版打标签时同步更新
 
 
 @app.context_processor
@@ -228,9 +229,11 @@ def save_tasks(tasks):
     atomic_write_json(DATA_FILE, tasks)
 
 
-def is_channel_unique(tasks, channel, task_name=None):
+def is_channel_unique(tasks, channel, exclude_key=None):
+    """频道号查重：exclude_key=编辑时按原频道名（字典键）排除自己，改名/改号都不误判；
+    新增时传 None，任何同号条目都判重"""
     for key, task in tasks.items():
-        if task['channel'] == channel and (task_name is None or task_name != task['name']):
+        if task['channel'] == channel and key != exclude_key:
             return False
     return True
 
@@ -342,6 +345,17 @@ def db_delete_channel(channel):
         db_conn.commit()
 
 
+def db_rename_channel(old, new):
+    """改号迁移：分片行与 epoch 元数据整体过户到新频道号（调用前须通过录制中/新号冲突两道闸门）"""
+    with db_lock:
+        db_conn.execute('UPDATE segments SET channel=? WHERE channel=?', (new, old))
+        row = db_conn.execute('SELECT v FROM meta WHERE k=?', (f'epoch_cap:{old}',)).fetchone()
+        if row:   # 回绕纪元上限跟着走，防新号沿用旧纪元判定错乱
+            db_conn.execute('INSERT OR REPLACE INTO meta VALUES(?,?)', (f'epoch_cap:{new}', row[0]))
+            db_conn.execute('DELETE FROM meta WHERE k=?', (f'epoch_cap:{old}',))
+        db_conn.commit()
+
+
 def db_fnames(channel):
     with db_lock:
         rows = db_conn.execute('SELECT fname FROM segments WHERE channel=?', (channel,)).fetchall()
@@ -405,9 +419,13 @@ class ChannelState:
         return self.max_segments()
 
     # ---- 基本派生 ----
+    def td(self):
+        """生效片长：TARGETDURATION=-1（实测未成功）时退回 3，保证清单/容量计算始终合法"""
+        return self.TARGETDURATION if self.TARGETDURATION > 0 else 3
+
     def max_segments(self):
-        """keepHours 折算的分片数上限"""
-        return max(10, int(self.keep_hours * 3600 / max(1, self.TARGETDURATION)))
+        """keepHours 折算的分片数上限（用生效片长：-1 探测期间退 3，实测后即真实值）"""
+        return max(10, int(self.keep_hours * 3600 / self.td()))
 
     def watched(self):
         return (time.time() - self.reqStamp) < WATCH_INTERVAL
@@ -1003,6 +1021,37 @@ def build_record_command(state, best_stream, limit_sec):
     return args
 
 
+def probe_td_from_raw(state):
+    """TARGETDURATION=-1 时实测源站片长：下载器解析源清单时把原始 m3u8 存为
+    tmp 目录下 raw.m3u8，其中 #EXT-X-TARGETDURATION 就是源站声明的片长——
+    一行正则即得，不解析 TS、不依赖 ffmpeg、连 JSON 都不用碰。
+    取值向上取整（HLS 规范：TARGETDURATION ≥ 最大片长；声明不短于实际，
+    播放器才不会提前请求下一片导致卡边）。成功后回写 tasks.json，配置不再是
+    -1 → 探测天然只运行一次；探测期间 td() 退回 3 保证清单合法。"""
+    if state.TARGETDURATION != -1:
+        return
+    raw_path = os.path.join(RAMDISK_ROOT, f'fhws_{state.channel}_', 'raw.m3u8')
+    try:
+        if not os.path.isfile(raw_path):
+            return                          # 本轮还没写出（解析需 1~2s），下轮录制循环顺带再查
+        with open(raw_path, encoding='utf-8-sig') as f:    # 文件带 BOM，必须 utf-8-sig
+            m = re.search(r'#EXT-X-TARGETDURATION:\s*([\d.]+)', f.read())
+        if not m:
+            return
+        td = max(1, math.ceil(float(m.group(1))))
+    except Exception:
+        return                              # 老版本下载器无 raw.m3u8 / 读取异常 → 保持 -1 下轮再试
+    # 回写配置：点播与重启后依然有效（内存法在"重启后未开录就点播"时会拿到 -1 直接乱套）
+    tasks = load_tasks()
+    if state.name in tasks:
+        tasks[state.name]['TARGETDURATION'] = td
+        save_tasks(tasks)
+    state.task['TARGETDURATION'] = td
+    state.TARGETDURATION = td
+    print(f'[实测] {state.name} ch{state.channel} 源站声明片长 {m.group(1)}s → '
+          f'TARGETDURATION={td} 已回写 tasks.json（仅探测这一次）', ymd())
+
+
 def _count_record_procs():
     """统计当前在跑的下载器进程数（按进程名匹配，与 find_m3u8dl_process 同款逻辑）。
     不按 exe 全路径匹配：Windows 下 psutil 报告的路径可能因映射盘/短路径形态与
@@ -1028,6 +1077,8 @@ def recorder_loop(state):
             in_win, remaining = window_state(state.windows)
             proc, elapsed = find_m3u8dl_process(state.channel)
             now = time.time()
+            if state.TARGETDURATION == -1:
+                probe_td_from_raw(state)    # -1 实测：raw.m3u8 写出即回写配置，探测只跑一次
             # 新窗口开始检测：首次起录加 0~30s 随机抖动错峰——整点多频道齐醒瞬时
             # 连发取流，易触发源站对同 IP 并发连接的限速（403 / 清单刷新超时）
             if in_win and not state.prev_in_win:
@@ -1179,6 +1230,66 @@ def start_global_threads():
     threading.Thread(target=reconcile_loop, daemon=True).start()
 
 
+DEAD_CHANNEL_AGE_SEC = 48 * 3600   # 死频道残留判定：task 已不存在且目录内最新文件超过该时长未更新
+
+
+def _newest_mtime(path):
+    """目录树内最新文件的 mtime；空目录返回 0"""
+    newest = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                newest = max(newest, os.path.getmtime(os.path.join(root, f)))
+            except OSError:
+                pass
+    return newest
+
+
+def cleanup_dead_channels():
+    """启动清理死频道残留：ch{N}/quarantine_ch{N}/fhws_{N}_ 的 N 不在 tasks 里、
+    且最新内容超过 48 小时无更新 → 整目录删除并同步清索引。
+    防反复增删频道后磁盘被无名数据填满，也防旧号被新频道复用时吃到陈年分片"""
+    try:
+        live = {int(t['channel']) for t in load_tasks().values()}
+    except Exception as e:
+        print(f'[清理] 死频道检测跳过（tasks 读取失败: {e}）', ymd())
+        return
+    now = time.time()
+    dead = []   # (频道号, 描述)
+    # HDD 缓存 + 回绕隔离区（ch{N} / quarantine_ch{N}）
+    if os.path.isdir(HDD_ROOT):
+        for entry in os.listdir(HDD_ROOT):
+            m = re.fullmatch(r'(?:quarantine_)?ch(\d+)', entry)
+            if not m or int(m.group(1)) in live:
+                continue
+            path = os.path.join(HDD_ROOT, entry)
+            newest = _newest_mtime(path)
+            if newest and now - newest < DEAD_CHANNEL_AGE_SEC:
+                continue          # 48h 内还有动静：可能是刚删的任务，给用户留后悔期
+            shutil.rmtree(path, ignore_errors=True)
+            dead.append((int(m.group(1)),
+                         f'{entry}({(now - newest) / 3600:.0f}h 前最后更新)' if newest else f'{entry}(空)'))
+    # ramdisk 中转（fhws_{N}_ 前缀，暂存性质，同样 48h 规则）
+    if os.path.isdir(RAMDISK_ROOT):
+        for entry in os.listdir(RAMDISK_ROOT):
+            m = re.match(r'^fhws_(\d+)_', entry)
+            if not m or int(m.group(1)) in live:
+                continue
+            path = os.path.join(RAMDISK_ROOT, entry)
+            newest = _newest_mtime(path)
+            if newest and now - newest < DEAD_CHANNEL_AGE_SEC:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            dead.append((int(m.group(1)), entry))
+    if not dead:
+        return
+    # 索引同步：目录删了，DB 行与 epoch 元数据一并清（防同号新频道撞悬空索引）
+    for ch in {c for c, _ in dead}:
+        db_delete_channel(ch)
+        db_meta_del(f'epoch_cap:{ch}')
+    print(f'[清理] 死频道残留（task 不存在且超 48h）：{", ".join(d for _, d in dead)}', ymd())
+
+
 def start_all_monitoring__():
     global states, ts_task
     dict_task = load_tasks()
@@ -1187,6 +1298,7 @@ def start_all_monitoring__():
     states = {}
     ts_task = {}
     db_init()
+    cleanup_dead_channels()   # 启动即扫一遍死频道残留（task 不存在且超 48h）
     for name, task_info in dict_task.items():
         state = ChannelState(name, task_info)
         state.rebuild_from_disk()  # 启动扫盘一次，重建列表（文件系统=事实来源）
@@ -1274,6 +1386,7 @@ def channel_runtime_stats(task, state):
         'badge': '待命', 'badge_cls': 'secondary',
         'detail': '', 'win': task.get('recordWindows', ''),
         'seg': 0, 'cap': 0, 'size': '0 KB', 'latest': '-',
+        'req': '无', 'watching': False,     # 最后点播时间（reqStamp 内存态，重启清零）
     }
     if not state:
         st['badge'] = '未初始化'
@@ -1284,7 +1397,11 @@ def channel_runtime_stats(task, state):
     st['seg'] = seg
     st['cap'] = state.max_segments()
     st['size'] = fmt_size(size)
-    st['latest'] = datetime.fromtimestamp(latest).strftime('%H:%M:%S') if latest > 0 else '-'
+    st['latest'] = datetime.fromtimestamp(latest).strftime('%m-%d %H:%M:%S') if latest > 0 else '-'   # 带月日：最新片可能是昨天的
+    if state.reqStamp > 0:
+        # 带月日：跨天录制时"最后点播"可能是昨天，只给时分会有歧义
+        st['req'] = datetime.fromtimestamp(state.reqStamp).strftime('%m-%d %H:%M:%S')
+        st['watching'] = state.watched()
 
     in_win, remaining = window_state(state.windows)
     proc, elapsed = find_m3u8dl_process(state.channel)
@@ -1443,6 +1560,7 @@ def save_task():
     url = request.form['url']
     original_name = request.form.get('original_name')
     editing = bool(original_name and original_name in tasks)
+    old_channel = tasks[original_name]['channel'] if editing else None   # 改号迁移用（改号判定在下方）
     # 频道号留空：编辑时沿用原号；新建时从 100 起自动分配（跳过已占号与 hdd_cache 里已存在的历史目录）
     channel_raw = request.form.get('channel', '').strip()
     if channel_raw == '':
@@ -1463,8 +1581,54 @@ def save_task():
     else:
         TARGETDURATION = int(TARGETDURATION)
 
-    if not is_channel_unique(tasks, channel, name):
+    # 编辑时按原键排除自己（改名/改号都不误判）；新增时谁都不排除，重号照拦
+    if not is_channel_unique(tasks, channel, original_name if editing else None):
         return "频道必须唯一。", 400
+
+    # ---- 改号迁移：缓存/索引跟着新频道号走（只改名不动号则完全不受影响）----
+    if editing and old_channel != channel:
+        proc, _ = find_m3u8dl_process(old_channel)
+        if proc:
+            return "该频道正在录制，不能改号（等窗口结束或先停用该频道；改其他字段不受限）。", 400
+        # 闸门二：新号已有数据 → 拒绝，防止旧数据被覆盖或混入
+        clash = []
+        with db_lock:
+            if db_conn.execute('SELECT 1 FROM segments WHERE channel=? LIMIT 1', (channel,)).fetchone():
+                clash.append('分片索引')
+        for p, label in ((os.path.join(HDD_ROOT, f'ch{channel}'), 'HDD 缓存'),
+                         (os.path.join(HDD_ROOT, f'quarantine_ch{channel}'), '回绕隔离区')):
+            if os.path.isdir(p) and os.listdir(p):
+                clash.append(label)
+        if clash:
+            return f"频道号 {channel} 已有历史数据（{'、'.join(clash)}），换个号或先清理。", 400
+        # 新号目录存在但为空 → 腾位（os.rename 不允许落到已存在的路径上）
+        for p in (os.path.join(HDD_ROOT, f'ch{channel}'),
+                  os.path.join(HDD_ROOT, f'quarantine_ch{channel}')):
+            try:
+                os.rmdir(p)
+            except OSError:
+                pass
+        # 执行迁移：目录 rename（同盘瞬时，几 GB 也是秒级）→ 索引过户 → ramdisk 死会话清掉
+        try:
+            old_hdd = os.path.join(HDD_ROOT, f'ch{old_channel}')
+            if os.path.isdir(old_hdd):
+                os.rename(old_hdd, os.path.join(HDD_ROOT, f'ch{channel}'))
+                print(f'[迁移] {original_name} ch{old_channel} → ch{channel}：HDD 缓存/索引已过户', ymd())
+            old_q = os.path.join(HDD_ROOT, f'quarantine_ch{old_channel}')
+            if os.path.isdir(old_q):
+                os.rename(old_q, os.path.join(HDD_ROOT, f'quarantine_ch{channel}'))
+        except OSError as e:
+            return f"缓存目录迁移失败: {e}", 500
+        db_rename_channel(old_channel, channel)
+        # ramdisk 中转残留：此时无录制进程，里面只有已转移/死会话文件，新号也用不到旧目录
+        try:
+            if os.path.isdir(RAMDISK_ROOT):
+                for entry in os.listdir(RAMDISK_ROOT):
+                    if entry.startswith(f'fhws_{old_channel}_'):
+                        shutil.rmtree(os.path.join(RAMDISK_ROOT, entry), ignore_errors=True)
+        except Exception as e:
+            print(f'[迁移] ramdisk 残留清理失败（不影响数据）: {e}', ymd())
+
     if original_name is None and name in tasks:
         return f"{name} {tasks[name]['channel']} 已经存在。", 400
     if original_name and original_name != name:
@@ -1600,7 +1764,7 @@ def generate_vod_m3u8(channel):
         return f"频道 {channel} 未找到。", 404
     state.reqStamp = time.time()
     from_seq = request.args.get('from', type=int) or 0
-    TD = state.TARGETDURATION
+    TD = state.td()
     with state.lock:
         body = []
         first_id = 0
@@ -1654,7 +1818,7 @@ def channel_segments(channel):
                 continue
             mt, sz = meta.get(fname, (0, 0))
             segs.append({'id': fid, 't': int(mt), 's': sz})
-    return {'name': state.name, 'td': state.TARGETDURATION,
+    return {'name': state.name, 'td': state.td(),
             'count': len(segs), 'segments': segs}
 
 
@@ -1904,7 +2068,7 @@ def generate_m3u8(channel):
     if not state:
         return f"频道 {channel} 未找到。", 404
     state.reqStamp = time.time()
-    TD = state.TARGETDURATION
+    TD = state.td()
     header_only = f'#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{TD}\n'
 
     with state.lock:
@@ -2005,7 +2169,7 @@ def stats(channel):
         f'频道: {state.name} (ch{state.channel})',
         f'预录窗口: {state.recordWindows or "(未配置)"}  当前{"在窗口内" if in_win else "不在窗口内"}  剩余 {remaining:.0f}s',
         f'录制进程: {"运行中 %.0fs" % elapsed if proc else "未运行"}',
-        f'HDD 分片: {len(state.ids)} / 上限 {state.max_segments()} (keepHours={state.keep_hours}h, TD={state.TARGETDURATION}s)',
+        f'HDD 分片: {len(state.ids)} / 上限 {state.max_segments()} (keepHours={state.keep_hours}h, TD={state.td()}s)',
         f'HDD 目录: {state.hdd_dir}',
         f'ramdisk 中转: {state.watch_dir()}',
         f'播放头(最后已下发 seq): {state.playhead_seq}',

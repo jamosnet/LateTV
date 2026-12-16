@@ -106,6 +106,7 @@
                 <div class="col-md-3 col-6">
                     <div class="small">{{ st.seg }} 片 · {{ st.size }}</div>
                     <div class="text-muted small">最新片 {{ st.latest }}</div>
+                    <div class="text-muted small">最后点播 {{ st.req }}{% if st.watching %} <span class="badge bg-success">点播中</span>{% endif %}</div>
                 </div>
                 <div class="col-md-3 col-6">
                     <input type="text" class="form-control form-control-sm play-url w-100"
@@ -181,7 +182,7 @@
                                             <div class="accordion-body py-2">
                                                 <div class="row">
                                                     <label class="col-sm-3 col-form-label form-label-sm">TARGETDURATION</label>
-                                                    <div class="col-sm-4"><input type="number" min="1" class="form-control form-control-sm" name="TARGETDURATION" value="{{ task.TARGETDURATION }}"></div>
+                                                    <div class="col-sm-4"><input type="number" min="-1" title="填 -1：起录后从源清单实测片长并回写本配置（只探测一次）" class="form-control form-control-sm" name="TARGETDURATION" value="{{ task.TARGETDURATION }}"></div>
                                                     <div class="form-text">单个分片目标时长(秒)，用于折算缓存上限与下发 m3u8 头，保持默认 3</div>
                                                 </div>
                                                 <div class="row mt-2">
@@ -274,7 +275,7 @@
                         </div>
                         <div class="row mb-2">
                             <label class="col-sm-3 col-form-label form-label-sm">TARGETDURATION</label>
-                            <div class="col-sm-3"><input type="number" min="1" class="form-control form-control-sm" name="TARGETDURATION" value="3"></div>
+                            <div class="col-sm-3"><input type="number" min="-1" title="填 -1：起录后从源清单实测片长并回写本配置（只探测一次）" class="form-control form-control-sm" name="TARGETDURATION" value="3"></div>
                             <label class="col-sm-3 col-form-label form-label-sm">分片 id 连续</label>
                             <div class="col-sm-3">
                                 <select class="form-select form-select-sm" name="idLianxu">
