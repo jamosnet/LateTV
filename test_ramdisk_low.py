@@ -2,11 +2,11 @@
 """ramdisk 低水位兜底规则实测（原设计 a 补充）：
 a. HDD 单频道 >= 100 片 → 攒 180s 批量转移
 b. HDD 单频道 <  100 片 → 发现一个转移一个
-a 补充. ramdisk 剩余 < 100MB → 无视攒批立即转移（本次验证的规则）
+a 补充. ramdisk 剩余 < 100MB → 无视批量时限立即转移（本次验证的规则）
 
 方法：真跑 transfer_loop 线程，fake 一个 100 片存量的频道 + ramdisk 目录里
-5 个"已就绪"分片（两轮轮询大小一致）。先在"盘很空"下验证攒批生效（不搬），
-再把剩余空间 patch 成 50MB 验证兜底立即搬。全程不碰真实 DB（db_insert 打桩）。
+5 个"已就绪"分片（两轮轮询大小一致）。先在"盘很空"下验证批量时限生效（不搬），
+再把剩余空间 patch 成 50MB 验证兜底立即搬。全程不碰真实 DB（db_insert_many 打桩）。
 """
 import io
 import os
@@ -37,7 +37,7 @@ def make_state(wdir, hdd_dir):
     st = types.SimpleNamespace(
         channel=901, name='低水位测试', hdd_dir=hdd_dir,
         lock=threading.Lock(),
-        ids=list(range(1, 101)),          # HDD 存量 100 片 = 进入攒批模式
+        ids=list(range(1, 101)),          # HDD 存量 100 片 = 进入批量模式
         fn={i: f'{i}.ts' for i in range(1, 101)},
         epoch_cap=0, wrap_quarantine={}, transfer_count=0,
         last_prod_ts=time.time(),
@@ -83,22 +83,22 @@ def main():
     os.makedirs(wdir)
     os.makedirs(hdd)
     latetv.RAMDISK_ROOT = wdir                    # 指向临时目录
-    latetv.db_insert = lambda *a, **k: None       # 不碰真实 DB
+    latetv.db_insert_many = lambda *a, **k: None  # 不碰真实 DB
     latetv.states = {'ch901': make_state(wdir, hdd)}
 
     seed_ramdisk(wdir)
     fake = FakeDisk(10 * 1024**3)                 # 先给 10GB 空闲
     shutil.disk_usage = fake
 
-    # ---- 阶段 A：盘很空 + HDD>=100 + 分片不到 180s → 攒批生效，不搬 ----
+    # ---- 阶段 A：盘很空 + HDD>=100 + 分片不到 180s → 批量时限生效，不搬 ----
     out = io.StringIO()
     sys.stdout = out
     run_loop(7)                                   # 约 2~3 轮轮询，足以构成"就绪"判定
     sys.stdout = sys.__stdout__
     left = [f for f in os.listdir(wdir) if f.endswith('.ts')]
-    check('阶段A 攒批生效（盘空时不搬，等满 180s）', len(left) == 5,
+    check('阶段A 批量时限生效（盘空时不搬，等满 180s）', len(left) == 5,
           f'ramdisk 剩 {len(left)} 片（预期 5）')
-    check('阶段A 无"跳过攒批"日志', '跳过攒批' not in out.getvalue())
+    check('阶段A 无兜底日志', '立即转移' not in out.getvalue())
 
     # ---- 阶段 B：剩余空间 patch 成 50MB < 100MB → 立即转移 ----
     fake.ramdisk_free = 50 * 1024 * 1024
@@ -111,8 +111,8 @@ def main():
     check('阶段B 低水位立即转移（ramdisk 清空）', len(left) == 0,
           f'ramdisk 剩 {len(left)} 片')
     check('阶段B 5 片全部落盘 HDD', len(moved) == 5, f'hdd {len(moved)} 片')
-    check('阶段B 打出兜底日志', '跳过攒批' in out.getvalue(),
-          repr([l for l in out.getvalue().splitlines() if '攒批' in l][:1]))
+    check('阶段B 打出兜底日志', '立即转移' in out.getvalue(),
+          repr([l for l in out.getvalue().splitlines() if '搬运' in l][:1]))
     check('阶段B 入库计数同步（ids 105 个）',
           len(latetv.states['ch901'].ids) == 105,
           f'ids={len(latetv.states["ch901"].ids)}')

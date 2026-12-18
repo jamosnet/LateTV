@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-LateTV v5 —— 预录式长缓存直播回看代理
-架构（定稿 design-flow.html v5.5，存档于 参考素材/）：
+LateTV —— 预录式长缓存直播回看代理
+（程序版本号唯一来源 = 下方 APP_VERSION，与 GitHub Release tag 对应；
+架构定稿文档 design-flow.html 存档于 参考素材/，其自身版本号与程序无关）：
   预录调度器(recordWindows 时间窗) → N_m3u8DL-RE(limit=窗口剩余时长，优雅自退)
   → ramdisk 中转区(每频道一目录) → 搬运线程(2.5s轮询，完整分片双条件)
   → HDD 每频道扁平目录(分片名=源m3u8 media sequence，零改名) → Flask m3u8/ts
@@ -9,10 +10,14 @@ LateTV v5 —— 预录式长缓存直播回看代理
   清理：两条规则互不掺和——有人看(120s内有请求)：只删播放头之前、留缓冲，看完即删；
         无人看：keepHours 折算分片数上限，从头部删最旧（点播中放弃该规则，播放本身就在持续删除）
   回绕：新分片 id < 当前最小 id → 立即删除该频道全部旧分片并重置播放头(无论是否在播放)
-  播放：从最旧分片开播、每次下发3个、单播放头(记 seq 值)、追上录制边缘画面停住不重录
+  播放：从最旧分片开播、每次下发 TS_NUM_PER_REQUEST(=5) 个、浮点播放头（按
+        TD-M3U8_PACE_LEAD 常数节奏推进，余量记账不丢，供给恒快于消耗，
+        单次推进上限 K 片防离散请求跳边缘）、追上录制边缘贴边等待画面停住不重录
 """
 from flask import Flask, render_template, request, redirect, url_for, Response, send_from_directory, flash
 import json
+import gzip
+import io
 import math
 import os
 import sys
@@ -57,6 +62,38 @@ app = Flask(__name__,
             static_folder=os.path.join(startup_directory, 'static'))
 app.secret_key = os.urandom(24)  # flash 提示用（仅会话签名，与业务无关）
 
+# ---- 文本响应 gzip 压缩（标准库实现，不加第三方依赖）----
+# 首页 HTML 渲染出来 182KB，压缩后 ~13KB，老机器局域网传输明显提速。
+# 只压文本类；ts/mp4 等二进制经 send_file 走 direct_passthrough 天然跳过，
+# 已压缩内容（Content-Encoding 已存在）与小于阈值的不压。
+GZIP_MIMES = {'text/html', 'text/css', 'application/javascript',
+              'application/json', 'image/svg+xml', 'text/plain'}
+GZIP_MIN_SIZE = 500              # 小于该字节数不压（压了更亏）
+
+
+@app.after_request
+def gzip_response(resp):
+    if 'gzip' not in request.headers.get('Accept-Encoding', '').lower() \
+            or resp.direct_passthrough or not (200 <= resp.status_code < 300):
+        return resp
+    if (resp.mimetype or '').split(';')[0].strip() not in GZIP_MIMES \
+            or resp.headers.get('Content-Encoding'):
+        return resp
+    data = resp.get_data()
+    if len(data) < GZIP_MIN_SIZE:
+        return resp
+    buf = io.BytesIO()
+    with gzip.GzipFile(mode='wb', fileobj=buf, compresslevel=6, mtime=0) as f:
+        f.write(data)
+    gz = buf.getvalue()
+    if len(gz) >= len(data):     # 压不动（已压缩内容）就原样返回
+        return resp
+    resp.set_data(gz)
+    resp.headers['Content-Encoding'] = 'gzip'
+    resp.headers['Content-Length'] = str(len(gz))
+    resp.headers.add('Vary', 'Accept-Encoding')
+    return resp
+
 # 数据目录：Windows 不设环境变量 → 默认=程序目录（zip 解压即用，配置/缓存/导出全在
 # 程序旁，一切可见可改，行为与历史版本完全一致）；容器设 LATETV_DATA_DIR=/data——
 # 程序在镜像里，卷只挂数据目录（业界标准形态），升级镜像自动换新代码、数据不动
@@ -72,7 +109,7 @@ DATA_FILE = data_path('tasks.json')
 CONFIG_FILE = data_path('latetv.json')
 DB_FILE = data_path('segments.db')
 
-APP_VERSION = 'v0.1.5'            # 与 GitHub Release tag 对应，发版打标签时同步更新
+APP_VERSION = 'v0.1.6'            # 与 GitHub Release tag 对应，发版打标签时同步更新
 
 
 @app.context_processor
@@ -86,7 +123,6 @@ M3U8DL_EXE = 'N_m3u8DL-RE.exe' if os.name == 'nt' else 'N_m3u8DL-RE'   # Linux/�
 M3U8DL_EXTRA_PARAM = ''
 M3U8DL_PROCESS_TIMEOUT = 650
 DOWNLOAD_FORCE = False            # 旧方案遗留，新方案不使用（保留键位兼容）
-TARGETDURATION_DECSEC = 0         # 预留配置，新方案不使用，保持不动
 RAMDISK_ROOT = 'fhwstemp'         # ramdisk 中转根目录（下载器 tmp-dir），相对路径按数据目录解析
 HDD_ROOT = 'hdd_cache'            # HDD 缓存根目录（每频道一个子目录 ch{频道号}），相对数据目录
 SAVE_DIR = 'fhwszw'               # 下载器 save-dir（成品目录，直播录制中途只写 tmp-dir）
@@ -107,14 +143,21 @@ MAX_RECORD_PROCS = 6              # 全局录制并发上限：同时最多 N �
 slot_lock = threading.Lock()      # 槽位锁：把"数槽位→起进程"变成原子动作。各频道线程在窗口
                                   # 整点同时对齐醒来，若数槽和起进程之间隔着取流网络请求，
                                   # 大家都会数到"没满"然后各自起录（实测 6 上限跑出 9 个）
-TRANSFER_BATCH_HDD_MIN = 100      # HDD 单频道分片达到该数后进入攒批模式（低于该数逐片快转）
-TRANSFER_BATCH_AGE_SEC = 180      # 攒批模式：ramdisk 最老就绪分片超过该秒数才批量转移（默认攒 3 分钟）
-RAMDISK_MIN_FREE_MB = 100         # 攒批兜底：ramdisk 剩余低于该值立即转移（原设计 a 补充，1G 盘按此永不写满）
+TRANSFER_BATCH_HDD_MIN = 100      # HDD 单频道分片达到该数后进入批量模式（低于该数逐片快转）
+TRANSFER_BATCH_AGE_SEC = 180      # 批量模式：ramdisk 最老就绪分片超过该秒数才整批转移（默认凑 3 分钟）
+RAMDISK_MIN_FREE_MB = 100         # 批量兜底：ramdisk 剩余低于该值立即转移（原设计 a 补充，1G 盘按此永不写满）
 SHRINK_RESERVE = 60               # 兜底收缩时每频道至少保留的最新片数（均匀降级，不清空任何频道）
-KILL_GRACE_SEC = 90               # 窗口结束后进程仍未退出的强制杀宽限（秒）
 STUCK_KILL_SEC = 40               # 卡住检测：N 秒无新文件
 STUCK_KILL_MIN_ELAPSED = 90       # 卡住检测：进程至少运行 N 秒后才判卡
-TS_NUM_PER_REQUEST = 3            # 每次 m3u8 下发分片数
+PROC_CACHE_INTERVAL = 2           # 下载器进程表缓存刷新间隔（秒）：全程序共享一次扫描结果
+TS_NUM_PER_REQUEST = 5            # 直播清单每次下发的分片数：决定播放缓冲上限（5×5s=25s，
+                                  # 低于 hls.js maxBufferLength 30s，即缓冲封顶约 25s）。
+                                  # 供给节奏由 M3U8_PACE_LEAD 保证恒快于消耗，此值只影响
+                                  # 缓冲上限与抗抖动余量，不参与防卡顿
+M3U8_PACE_LEAD = 1.0              # 播放头推进提前量（秒）：推进周期 = TD - 该值。供给速率
+                                  # 1/(TD-1) 片/秒 > 消耗速率 1/真实片长（协议保证真实片长≤TD），
+                                  # 缓冲只涨不跌；v1 用常数 3 跑通数月即同原理。若个别频道仍
+                                  # 缓慢失血可调大（2.0=供给 1片/(TD-2)秒），贴边等待兜底防越过
 WRAP_GAP = 100                    # 回绕判定阈值：新 id 比当前最小 id 小超过该值才算疑似重置（防个别乱序误判）
 WRAP_CONFIRM_COUNT = 200          # 回绕确认阈值：隔离区攒满该数量才真删（广告 id 波动≈10分钟产出内攒不满；真回绕会持续增长必超）
 QUICK_FAIL_SEC = 60               # 起录后不足该秒数即退出 = 快速失败（源站故障特征），触发退避
@@ -292,6 +335,11 @@ db_lock = threading.Lock()
 def db_init():
     global db_conn
     db_conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    # WAL 模式：读写不再互斥（搬运写库时网页查询不用排队，外部工具也能连库）；
+    # synchronous=NORMAL：提交不逐次强制刷盘，断电最多丢最后几秒账目，
+    # 而账本随时能从磁盘文件重建，无实际风险
+    db_conn.execute('PRAGMA journal_mode=WAL')
+    db_conn.execute('PRAGMA synchronous=NORMAL')
     db_conn.execute('''CREATE TABLE IF NOT EXISTS segments(
         channel INTEGER,
         fname   TEXT,
@@ -327,6 +375,17 @@ def db_insert(channel, fname, size, mtime):
     with db_lock:
         db_conn.execute('INSERT OR REPLACE INTO segments VALUES(?,?,?,?,?)',
                         (channel, fname, size, mtime, ymd()))
+        db_conn.commit()
+
+
+def db_insert_many(channel, rows):
+    """一批分片一次提交入账（代替逐行提交：每行一次 fsync 在繁忙 HDD 上
+    会把 db_lock 占满，网页查询全部排队）。行格式 (fname, size, mtime)。"""
+    if not rows:
+        return
+    with db_lock:
+        db_conn.executemany('INSERT OR REPLACE INTO segments VALUES(?,?,?,?,?)',
+                            [(channel, f, s, m, ymd()) for f, s, m in rows])
         db_conn.commit()
 
 
@@ -388,6 +447,7 @@ class ChannelState:
         self.fn = {}            # id -> 文件名
         self.anchor_seq = 0     # 播放锚点分片 id（0=未开播/被重置）
         self.anchor_stamp = 0.0
+        self.anchor_pos = 0.0   # 浮点播放头（分片单位）：按真实时间连续推进，不舍位丢余量
         self.playhead_seq = 0   # 最后已下发 seq
         self.reqStamp = 0.0     # 最后点播请求时间（m3u8/ts 均刷新）
         self.m3u8_content = ''
@@ -403,6 +463,7 @@ class ChannelState:
         self.last_slot_log = 0.0          # 并发槽位让位日志的节流时间戳
         self.start_after_ts = 0.0         # 本窗口首次起录的抖动截止时刻（错峰起录）
         self.prev_in_win = False          # 上一轮循环的窗口状态（用于检测新窗口开始）
+        self.window_end_log_ts = 0.0      # "窗口已结束等收尾"节流日志的时间戳
         self.wrap_quarantine_dir = os.path.join(HDD_ROOT, f'quarantine_ch{self.channel}')
         try:
             os.makedirs(self.hdd_dir, exist_ok=True)
@@ -536,16 +597,16 @@ def transfer_loop():
     while not exit_flag:
         try:
             total = 0
-            # 攒批兜底（原设计 a 补充）：ramdisk 剩余不足 → 本轮跳过攒批立即转移。
-            # 攒批正常会攒到 180s 产量（6 频道约 1GB），盘小时必然写满 → 下载器写盘
+            # 批量兜底（原设计 a 补充）：ramdisk 剩余不足 → 本轮跳过批量时限立即转移。
+            # 批量正常会凑到 180s 产量（6 频道约 1GB），盘小时必然写满 → 下载器写盘
             # 失败 fail-fast 硬崩（conhost 弹窗）。低水位兜底保证 1G 盘也永不满
             ramdisk_low = False
             try:
                 ramdisk_low = shutil.disk_usage(RAMDISK_ROOT).free < RAMDISK_MIN_FREE_MB * 1024 * 1024
             except Exception:
-                pass                          # 盘不可访问时按正常攒批处理，不阻塞搬运
+                pass                          # 盘不可访问时按正常批量处理，不阻塞搬运
             if ramdisk_low and time.time() - last_low_log > 60:
-                print(f'[搬运] ramdisk 剩余不足 {RAMDISK_MIN_FREE_MB}MB，跳过攒批立即转移', ymd())
+                print(f'[搬运] ramdisk 剩余不足 {RAMDISK_MIN_FREE_MB}MB，立即转移不清等待', ymd())
                 last_low_log = time.time()
             for state in list(states.values()):
                 wdir = state.watch_dir()
@@ -577,18 +638,20 @@ def transfer_loop():
                 prev_sizes[state.channel] = cur_sizes
                 # 候选按 id 升序搬运（单窗口内保证 HDD 顺序写入）
                 candidates.sort(key=lambda x: int(re.search(r'\d+', x[0]).group()))
-                # 攒批模式：HDD 分片充足（>= TRANSFER_BATCH_HDD_MIN）时，ramdisk 最老就绪分片
-                # 存放超过 TRANSFER_BATCH_AGE_SEC 才批量转移——降低 HDD 频繁小写入；
+                # 批量模式：HDD 分片充足（>= TRANSFER_BATCH_HDD_MIN）时，ramdisk 最老就绪分片
+                # 存放超过 TRANSFER_BATCH_AGE_SEC 才整批转移——降低 HDD 频繁小写入；
                 # HDD 分片不足时维持逐片快转（保证开播有货）；
-                # ramdisk 低水位时无视攒批时限立即搬（兜底优先于省盘）
+                # ramdisk 低水位时无视批量时限立即搬（兜底优先于省盘）
                 if candidates and not ramdisk_low and len(state.ids) >= TRANSFER_BATCH_HDD_MIN:
                     oldest = min(mtime for _, _, mtime in candidates)
                     if time.time() - oldest < TRANSFER_BATCH_AGE_SEC:
-                        candidates = []   # 未到攒批时限，本轮不搬（下轮 2.5s 后再看）
+                        candidates = []   # 未到批量时限，本轮不搬（下轮 2.5s 后再看）
+                pending_rows = []     # 本频道本轮的账目行，搬完一次提交
                 for fname, size, mtime in candidates:
                     if exit_flag:
                         break
-                    transfer_one(state, wdir, fname, size, mtime)
+                    transfer_one(state, wdir, fname, size, mtime, pending_rows)
+                db_insert_many(state.channel, pending_rows)
             # ramdisk 水位日志（每分钟最多一条）
             if time.time() - last_wm_log > 60:
                 mb = total / 1024 / 1024
@@ -602,7 +665,9 @@ def transfer_loop():
         sleep_intervals(TRANSFER_INTERVAL)
 
 
-def transfer_one(state, wdir, fname, size, mtime):
+def transfer_one(state, wdir, fname, size, mtime, pending):
+    """搬一个分片：复制到 HDD 后把账目行挂到 pending，由调用方凑满一批后
+    一次提交（db_insert_many）——避免逐行 commit 在繁忙 HDD 上占死 db_lock。"""
     src = os.path.join(wdir, fname)
     m = re.search(r'\d+', fname)
     if not m:
@@ -670,7 +735,7 @@ def transfer_one(state, wdir, fname, size, mtime):
         except OSError:
             pass
         return
-    db_insert(state.channel, fname, size, mtime)
+    pending.append((fname, size, mtime))   # 账目行随批提交（见 db_insert_many）
     with state.lock:
         if fid in state.fn:
             return
@@ -865,6 +930,24 @@ def cleanup_loop():
 
 # ================= 对账线程（低频一致性保障）=================
 
+def revive_dead_recorders():
+    """调度线程健康检查：任务启用中、标志在位，但录制线程已死 → 打日志并重新拉起。
+
+    recorder_loop 只守护下载进程，没有任何东西守护它自己——卡死（阻塞调用不抛
+    异常）或静默退出后，该频道永远无人调度，界面却还显示"录制中"。对账线程
+    每轮顺带看一眼，死了就补位。线程字典里没有条目的（重建窗口）不补，重建
+    自己会拉起。"""
+    for name, st in list(states.items()):
+        if not st.task.get('enabled', True) or not monitor_flags.get(name):
+            continue
+        t = monitor_threads.get(name)
+        if t is not None and not t.is_alive():
+            print(f'[对账] {name} ch{st.channel} 调度线程已死，自动拉起补位', ymd())
+            nt = threading.Thread(target=recorder_loop, args=(st,), daemon=True)
+            nt.start()
+            monitor_threads[name] = nt
+
+
 def reconcile_loop():
     print('[对账] 线程启动', ymd())
     while not exit_flag:
@@ -872,6 +955,7 @@ def reconcile_loop():
         if exit_flag:
             break
         try:
+            revive_dead_recorders()
             for state in list(states.values()):
                 with state.lock:
                     state.rebuild_from_disk()  # 磁盘为准（兜住崩溃/手工删文件/清理被打断）
@@ -904,18 +988,47 @@ def reconcile_loop():
 
 # ================= 录制线程（每频道一个：预录调度 + 进程守护）=================
 
+# ---- 下载器进程表缓存：全程序只做这一份全量扫描，所有线程/请求共享 ----
+# 之前每个调度线程每 5s 各自全量扫进程、首页每刷新再扫 6 次（Q8400 实测单次
+# 扫描 ~120ms，后台与网页抢 CPU，首页响应被拖到 2.8s）。集中扫描后，新进程
+# 起录/退出的感知最多延迟一个刷新周期（2s），调度循环 5s 一轮，语义不变。
+
+PROC_CACHE = []                    # [(pid, cmdline, create_time, Process)] 在跑下载器快照
+PROC_CACHE_TS = 0.0                # 最近一次扫描完成时刻（0=还没扫过第一轮）
+proc_cache_lock = threading.Lock()
+
+
+def proc_cache_loop():
+    global PROC_CACHE, PROC_CACHE_TS
+    name = os.path.basename(M3U8DL_EXE).lower()
+    while not exit_flag:
+        entries = []
+        try:
+            for p in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
+                try:
+                    if not p.info['name'] or p.info['name'].lower() != name:
+                        continue
+                    entries.append((p.info['pid'], ' '.join(p.info['cmdline'] or []),
+                                    p.info['create_time'], psutil.Process(p.info['pid'])))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        with proc_cache_lock:
+            PROC_CACHE = entries
+            PROC_CACHE_TS = time.time()
+        sleep_intervals(PROC_CACHE_INTERVAL)
+
+
 def find_m3u8dl_process(channel):
+    """查该频道的下载器进程——读进程缓存（由 proc_cache_loop 周期刷新）。"""
     marker = f'fhws_{channel}_'
-    try:
-        for process in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
-            try:
-                if process.info['name'] == M3U8DL_EXE and \
-                        marker in ' '.join(process.info['cmdline'] or []):
-                    return process, time.time() - process.info['create_time']
-            except Exception:
-                continue
-    except Exception:
-        pass
+    with proc_cache_lock:
+        snapshot = PROC_CACHE
+    now = time.time()
+    for pid, cmdline, create_time, proc in snapshot:
+        if marker in cmdline:
+            return proc, now - create_time
     return None, 0.0
 
 
@@ -1053,18 +1166,12 @@ def probe_td_from_raw(state):
 
 
 def _count_record_procs():
-    """统计当前在跑的下载器进程数（按进程名匹配，与 find_m3u8dl_process 同款逻辑）。
-    不按 exe 全路径匹配：Windows 下 psutil 报告的路径可能因映射盘/短路径形态与
-    本地路径不等（数出来恒偏少 → 上限失效），进程名匹配天然免疫。"""
-    name = os.path.basename(M3U8DL_EXE).lower()
-    n = 0
-    for proc in psutil.process_iter(['name']):
-        try:
-            if proc.info['name'] and proc.info['name'].lower() == name:
-                n += 1
-        except Exception:
-            continue
-    return n
+    """统计当前在跑的下载器进程数——直接读共享进程缓存，不再每次全量扫进程表。
+
+    进程名单来自 proc_cache_loop 按 exe 名匹配（不按全路径：Windows 下映射盘/
+    短路径形态导致路径比对恒偏少，进程名匹配天然免疫）。"""
+    with proc_cache_lock:
+        return len(PROC_CACHE)
 
 
 def recorder_loop(state):
@@ -1074,6 +1181,19 @@ def recorder_loop(state):
     print(f"[录制] 启动 {state.name} [ch{state.channel}] 预录窗口:{state.recordWindows or '未配置(不录制)'}", ymd())
     while monitor_flags.get(state.name) and not exit_flag:
         try:
+            # 僵尸防护：任务被删除/改名/改号/停用后，旧调度线程手里的 state 已过期，
+            # 它做任何清理或起录都可能是帮倒忙（给已删频道起进程、杀别频道的新进程）。
+            # 每轮先对一遍身份，不符就只睡觉；比对的几项正是编辑页能改的字段。
+            try:
+                _tn = load_tasks()
+                _t = _tn.get(state.name)
+                if _t is None or int(_t.get('channel', -1)) != state.channel \
+                        or _t.get('url') != state.task.get('url') \
+                        or not _t.get('enabled', True):
+                    sleep_intervals(5)
+                    continue
+            except Exception:
+                pass   # tasks 读取失败不阻断本轮，下轮再验
             in_win, remaining = window_state(state.windows)
             proc, elapsed = find_m3u8dl_process(state.channel)
             now = time.time()
@@ -1112,17 +1232,14 @@ def recorder_loop(state):
                     state.proc_started = 0
                     state.proc_limit = 0
                 elif not in_win:
-                    # 窗口已结束仍存活：正常由 --live-record-limit 自行退出，超宽限才强杀
-                    if state.proc_limit:
-                        overdue = now - state.proc_started - state.proc_limit
-                    else:
-                        overdue = elapsed - KILL_GRACE_SEC
-                    if overdue > KILL_GRACE_SEC:
-                        print(f'[录制] {state.name} 窗口已结束，进程超宽限 {KILL_GRACE_SEC}s 未退出，强制结束', ymd())
-                        kill_process(proc)
-                        clear_stale_files(state)
-                        state.proc_started = 0
-                        state.proc_limit = 0
+                    # 窗口已结束仍存活：下载器常慢于实时，limit 到点后还要花时间
+                    # 收尾"已解析待下载"的存量分片，收完自行退出——此时强杀只会
+                    # 白砍掉排队中的数据。真卡死由上方产出活性检测兜底（无产出
+                    # 即杀），这里只打一条节流日志，不干预进程。
+                    if now - state.window_end_log_ts > 300:
+                        print(f'[录制] {state.name} ch{state.channel} 窗口已结束，'
+                              f'等待下载器收尾存量分片（收完自行退出，卡死由产出检测兜底）', ymd())
+                        state.window_end_log_ts = now
             else:
                 # 进程消失：补退出日志（此前完全静默，"死→补位"闭环不可见）。
                 # 存活不足 QUICK_FAIL_SEC 的快速失败由下方退避日志负责，避免重复
@@ -1225,6 +1342,7 @@ def start_global_threads():
     if global_threads_started:
         return
     global_threads_started = True
+    threading.Thread(target=proc_cache_loop, daemon=True).start()
     threading.Thread(target=transfer_loop, daemon=True).start()
     threading.Thread(target=cleanup_loop, daemon=True).start()
     threading.Thread(target=reconcile_loop, daemon=True).start()
@@ -1302,7 +1420,11 @@ def start_all_monitoring__():
     for name, task_info in dict_task.items():
         state = ChannelState(name, task_info)
         state.rebuild_from_disk()  # 启动扫盘一次，重建列表（文件系统=事实来源）
-        clear_stale_files(state)   # 启动时清空 ramdisk 残留（下载器未运行，全是死会话孤儿）
+        # 清残留前先看下载器是否在跑：程序启动时目录里全是死会话孤儿，必清；
+        # 运行期被保存/删除/清缓存触发重建时，别的频道可能正在录制——不清，删了在写分片
+        _live_proc, _ = find_m3u8dl_process(state.channel)
+        if not _live_proc:
+            clear_stale_files(state)
         states[name] = state
         ts_task[name] = {**task_info, 'env': state}
         print(f'[初始化] {name} ch{state.channel} 磁盘分片 {len(state.ids)} 个，'
@@ -1318,8 +1440,19 @@ def start_all_monitoring__():
     start_global_threads()
 
 
+start_mutex = threading.Lock()   # 重建互斥：网页并发请求（双击保存/边保存边清缓存）会同时触发
+                                 # start_all_monitoring，无锁则两套重建交错，每频道跑出两个调度线程
+
 def start_all_monitoring():
-    threading.Thread(target=start_all_monitoring__).start()
+    if not start_mutex.acquire(blocking=False):
+        print('[初始化] 已有一次重建在进行，本次触发忽略', ymd())
+        return
+    def _run():
+        try:
+            start_all_monitoring__()
+        finally:
+            start_mutex.release()
+    threading.Thread(target=_run).start()
 
 
 # ================= 页面与管理接口 =================
@@ -1522,7 +1655,7 @@ def save_config():
         'RAMDISK_ROOT': str, 'HDD_DIR': str, 'SAVE_DIR': str,
         'TRANSFER_INTERVAL': float, 'WATCH_INTERVAL': int, 'PLAY_BUFF_KEEP': int,
         'THREAD_COUNT_DEFAULT': int, 'KEEP_HOURS_DEFAULT': float,
-        'FREE_MIN_GB': float, 'KILL_GRACE_SEC': int,
+        'FREE_MIN_GB': float,
         'SHRINK_RESERVE': int,
         'MAX_RECORD_PROCS': int,
         'TRANSFER_BATCH_HDD_MIN': int, 'TRANSFER_BATCH_AGE_SEC': int,
@@ -1782,7 +1915,9 @@ def generate_vod_m3u8(channel):
             elif state.id_lianxu and fid != prev + 1:
                 body.append('#EXT-X-DISCONTINUITY')
                 disc_n += 1
-            body.append(f'#EXTINF:{TD - 0.5:.6f},')
+            # EXTINF 写满声明片长：TD 已向上取整（≥ 最大真实片长），EXTINF=TD 满足
+            # HLS 规范（EXTINF ≤ TARGETDURATION），每片时长不少算，进度条/拖轴更准
+            body.append(f'#EXTINF:{TD:.6f},')
             body.append(fname)
             seg_n += 1
             prev = fid
@@ -2087,12 +2222,27 @@ def generate_m3u8(channel):
                 anchor_ok = True
         if not anchor_ok:
             sidx = 0
+            state.anchor_pos = 0.0
+            state.anchor_stamp = now
         else:
-            raw_delta = int((now - state.anchor_stamp) // TD) if state.anchor_stamp else 0
-            if raw_delta < 1:
-                # 一个分片还没播完又发起的请求 → 直接返回上次内容
-                return m3u8_response(state.m3u8_content or header_only)
-            sidx = i + min(raw_delta, TS_NUM_PER_REQUEST)
+            # 浮点播放头：按真实时间连续推进，推进周期 = TD - M3U8_PACE_LEAD（常数，
+            # 不依赖任何测量值）。供给速率 1/(TD-1) 片/秒 > 消耗速率（真实片长 ≤ TD），
+            # 缓冲只涨不跌。旧逻辑 elapsed//TD 每轮把不足一片的余量丢弃，供给恒略慢
+            # 于消耗，缓冲单调失血 2~5 分钟耗尽卡顿——2026-12-18 Q8400 实测根因
+            elapsed = max(0.0, now - state.anchor_stamp) if state.anchor_stamp else 0.0
+            pace = max(1.0, TD - M3U8_PACE_LEAD)
+            # 单次推进上限 = K 片：长间隔请求（离散 curl/偶发点开）不允许播放头
+            # 跳到录制边缘，否则"看完即删"清理会把播放头之前的缓存整段误删
+            # （2026-12-19 实测：一次隔了半小时的 curl 触发误删 373 片）。
+            # 正常观众轮询间隔 ~5s 远小于上限 K×pace，不受影响
+            state.anchor_pos += min(elapsed, TS_NUM_PER_REQUEST * pace) / pace
+            # 贴边等待：播放头最多顶到"边缘窗口起点"，追平录制边缘就停住不越过，
+            # 清单保持满窗（SAME 响应会让 hls.js 自动加快轮询，新片一到即恢复）
+            edge_pos = max(0, len(state.ids) - TS_NUM_PER_REQUEST)
+            if state.anchor_pos > edge_pos:
+                state.anchor_pos = float(edge_pos)
+            state.anchor_stamp = now
+            sidx = int(state.anchor_pos)
 
         if sidx >= len(state.ids):
             # 追上录制边缘（或录制已停止播完）：画面停住，不触发重录
@@ -2104,7 +2254,9 @@ def generate_m3u8(channel):
         tmpList = ['#EXTM3U', '#EXT-X-VERSION:3',
                    f'#EXT-X-TARGETDURATION:{TD}',
                    f'#EXT-X-MEDIA-SEQUENCE:{serve[0]}']
-        extinf = TD - 0.5
+        # EXTINF 写满声明片长：hls.js 轮询间隔只看 TARGETDURATION，EXTINF 满额
+        # 不影响供给节奏（2026-12-18 实测），时长统计/进度条也更准
+        extinf = TD
         disc_n = 0
         for k, fid in enumerate(serve):
             tmpList.append(f'#EXTINF:{extinf:.6f},')
@@ -2303,7 +2455,6 @@ if __name__ == '__main__':
     M3U8DL_PROCESS_TIMEOUT = config.get('M3U8DL_PROCESS_TIMEOUT', 650)
     DOWNLOAD_FORCE = config.get('DOWNLOAD_FORCE', False)      # 旧字段，兼容保留（不使用）
     M3U8DL_EXTRA_PARAM = config.get('M3U8DL_EXTRA_PARAM', '')
-    TARGETDURATION_DECSEC = config.get('TARGETDURATION_DECSEC', 0)  # 预留，不使用
     RAMDISK_ROOT = data_path(config.get('RAMDISK_ROOT', 'fhwstemp'))
     HDD_ROOT = data_path(config.get('HDD_DIR', 'hdd_cache'))
     SAVE_DIR = data_path(config.get('SAVE_DIR', 'fhwszw'))   # 下载器 save-dir（成品目录）
@@ -2319,9 +2470,9 @@ if __name__ == '__main__':
     TRANSFER_BATCH_HDD_MIN = int(config.get('TRANSFER_BATCH_HDD_MIN', 100))
     TRANSFER_BATCH_AGE_SEC = int(config.get('TRANSFER_BATCH_AGE_SEC', 180))
     SHRINK_RESERVE = int(config.get('SHRINK_RESERVE', 60))
-    KILL_GRACE_SEC = int(config.get('KILL_GRACE_SEC', 90))
     STUCK_KILL_SEC = int(config.get('STUCK_KILL_SEC', 40))
     STUCK_KILL_MIN_ELAPSED = int(config.get('STUCK_KILL_MIN_ELAPSED', 90))
+    PROC_CACHE_INTERVAL = float(config.get('PROC_CACHE_INTERVAL', 2))
     QUICK_FAIL_SEC = int(config.get('QUICK_FAIL_SEC', 60))
     BACKOFF_BASE_SEC = int(config.get('BACKOFF_BASE_SEC', 15))
     BACKOFF_MAX_SEC = int(config.get('BACKOFF_MAX_SEC', 300))

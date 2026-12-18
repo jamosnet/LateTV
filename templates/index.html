@@ -354,7 +354,7 @@
                         </div>
                         <div class="col-md-6 row align-items-center g-1">
                             <label class="col-sm-4 col-form-label form-label-sm">磁盘空闲下限(GB)</label>
-                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="FREE_MIN_GB" value="{{ cfg.get('FREE_MIN_GB', 50) }}"></div>
+                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="FREE_MIN_GB" value="{{ cfg.get('FREE_MIN_GB', 5) }}"></div>
                         </div>
                         <div class="col-md-6 row align-items-center g-1">
                             <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="录制进程连续这么长时间没有任何新分片产出（既无文件被搬运、CPU 时间也不再增长）→ 判定卡死，强制杀掉重启录制。与“卡住判定最短运行”配合防误杀">卡住强杀(秒)</label>
@@ -381,10 +381,6 @@
                                         <div class="col-md-6 row align-items-center g-1">
                                             <label class="col-sm-4 col-form-label form-label-sm">下载器路径</label>
                                             <div class="col-sm-8"><input type="text" class="form-control form-control-sm" name="M3U8DL_EXE" value="{{ cfg.get('M3U8DL_EXE','N_m3u8DL-RE.exe') }}"></div>
-                                        </div>
-                                        <div class="col-md-6 row align-items-center g-1">
-                                            <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="预录窗口结束后，允许录制进程自行退出的等待时间；超过这个宽限还不退（正常由下载器的 --live-record-limit 自行退出）才强制结束">强杀宽限(秒)</label>
-                                            <div class="col-sm-8"><input type="number" class="form-control form-control-sm" name="KILL_GRACE_SEC" value="{{ cfg.get('KILL_GRACE_SEC', 90) }}"></div>
                                         </div>
                                         <div class="col-md-6 row align-items-center g-1">
                                             <label class="col-sm-4 col-form-label form-label-sm" style="cursor:help;border-bottom:1px dashed #adb5bd" data-bs-toggle="tooltip" data-bs-placement="top" title="录制进程运行不足此时间不做卡住判定——刚起录的几十秒产出不稳定，防止起录阶段误杀">卡住判定最短运行(秒)</label>
