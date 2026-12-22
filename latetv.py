@@ -109,7 +109,7 @@ DATA_FILE = data_path('tasks.json')
 CONFIG_FILE = data_path('latetv.json')
 DB_FILE = data_path('segments.db')
 
-APP_VERSION = 'v0.1.6'            # 与 GitHub Release tag 对应，发版打标签时同步更新
+APP_VERSION = 'v0.1.7'            # 与 GitHub Release tag 对应，发版打标签时同步更新
 
 
 @app.context_processor
@@ -154,10 +154,10 @@ TS_NUM_PER_REQUEST = 5            # 直播清单每次下发的分片数：决�
                                   # 低于 hls.js maxBufferLength 30s，即缓冲封顶约 25s）。
                                   # 供给节奏由 M3U8_PACE_LEAD 保证恒快于消耗，此值只影响
                                   # 缓冲上限与抗抖动余量，不参与防卡顿
-M3U8_PACE_LEAD = 1.0              # 播放头推进提前量（秒）：推进周期 = TD - 该值。供给速率
-                                  # 1/(TD-1) 片/秒 > 消耗速率 1/真实片长（协议保证真实片长≤TD），
-                                  # 缓冲只涨不跌；v1 用常数 3 跑通数月即同原理。若个别频道仍
-                                  # 缓慢失血可调大（2.0=供给 1片/(TD-2)秒），贴边等待兜底防越过
+M3U8_PACE_LEAD = 0.5              # 播放头推进提前量（秒）：推进周期 = TD - 该值。供给速率
+                                  # 1/(TD-LEAD) 片/秒 > 消耗速率 1/真实片长（协议保证真实片长≤TD），
+                                  # 缓冲只涨不跌。若个别频道仍缓慢失血可调大（1.0=供给
+                                  # 1片/(TD-1)秒），贴边等待兜底防越过
 WRAP_GAP = 100                    # 回绕判定阈值：新 id 比当前最小 id 小超过该值才算疑似重置（防个别乱序误判）
 WRAP_CONFIRM_COUNT = 200          # 回绕确认阈值：隔离区攒满该数量才真删（广告 id 波动≈10分钟产出内攒不满；真回绕会持续增长必超）
 QUICK_FAIL_SEC = 60               # 起录后不足该秒数即退出 = 快速失败（源站故障特征），触发退避
@@ -506,8 +506,13 @@ class ChannelState:
                 pass
         return exact
 
-    def rebuild_from_disk(self):
-        """以磁盘为准重建 ordered（文件系统=事实来源）。
+    def scan_disk(self):
+        """锁外扫盘 + 回绕自愈（磁盘 IO 全部在此，HDD 几千分片可能耗时几十秒）。
+
+        此函数绝不持 state.lock——对账线程持锁扫盘会堵死同频道全部 m3u8 请求
+        （2026-12-22 00:46 实锤：generate_m3u8 等锁 33.8s > hls.js 10s 超时 →
+        播放器 fatal 停播）。返回 (pairs, healed)：pairs=[(id, 文件名)] 升序，
+        healed=本轮是否发生回绕自愈删除。
 
         含回绕自愈：程序崩溃可能打断回绕清理，磁盘上残留新旧两个纪元的
         分片（旧=大 id+旧 mtime；新=小 id+新 mtime）。若只按 id 排序吸收，
@@ -560,8 +565,28 @@ class ChannelState:
                 triples = [(i, f, mt) for i, f, mt in triples if i < self.epoch_cap]
                 healed = True
         pairs = sorted((i, f) for i, f, _ in triples)
-        self.ids = [i for i, _ in pairs]
-        self.fn = dict(pairs)
+        return pairs, healed
+
+    def apply_disk_pairs(self, pairs, healed):
+        """锁内合并扫盘结果（纯内存毫秒级，绝不碰磁盘）。
+
+        合并而非盲替：扫盘期间（几十秒）入库线程可能在加新片、proxy 404
+        即时修正可能在删行，整体替换会把扫描开始后的增量抹掉。规则与对账
+        语义一致——磁盘有索引无→补；磁盘无索引有→删。删到 anchor_seq 指向
+        的片时，下次请求 bisect 不到自然走重开播分支，与旧行为一致。
+        """
+        disk = dict(pairs)                              # 磁盘事实：id -> 文件名
+        gone = [i for i in self.ids if i not in disk]   # 索引有磁盘无 → 删
+        if gone:
+            gset = set(gone)
+            self.ids = [i for i in self.ids if i not in gset]
+            for i in gone:
+                self.fn.pop(i, None)
+        for i in sorted(i for i in disk if i not in self.fn):  # 磁盘有索引无 → 补
+            # 扫盘期间被清理线程删掉的片也会走到这里：文件已 os.remove，
+            # 索引短暂脏一行，proxy 404 即时修正兜底，下一轮对账自愈
+            bisect.insort(self.ids, i)
+            self.fn[i] = disk[i]
         if healed:
             self.reset_playback()
 
@@ -957,8 +982,9 @@ def reconcile_loop():
         try:
             revive_dead_recorders()
             for state in list(states.values()):
+                pairs, healed = state.scan_disk()          # 锁外：扫盘+回绕自愈（耗时大头）
                 with state.lock:
-                    state.rebuild_from_disk()  # 磁盘为准（兜住崩溃/手工删文件/清理被打断）
+                    state.apply_disk_pairs(pairs, healed)  # 锁内：毫秒级合并，不堵 m3u8
                 disk = {state.fn[i] for i in state.ids}
                 rows = db_fnames(state.channel)
                 for f in disk - rows:
@@ -1419,7 +1445,8 @@ def start_all_monitoring__():
     cleanup_dead_channels()   # 启动即扫一遍死频道残留（task 不存在且超 48h）
     for name, task_info in dict_task.items():
         state = ChannelState(name, task_info)
-        state.rebuild_from_disk()  # 启动扫盘一次，重建列表（文件系统=事实来源）
+        pairs, healed = state.scan_disk()          # 启动扫盘（无并发，文件系统=事实来源）
+        state.apply_disk_pairs(pairs, healed)
         # 清残留前先看下载器是否在跑：程序启动时目录里全是死会话孤儿，必清；
         # 运行期被保存/删除/清缓存触发重建时，别的频道可能正在录制——不清，删了在写分片
         _live_proc, _ = find_m3u8dl_process(state.channel)
@@ -1993,6 +2020,36 @@ def _purge_and_reply(state, doomed, log_tag):
     return {'ok': True, 'deleted': len(deleted), 'freed_mb': freed_mb}
 
 
+@app.route('/api/preview_command', methods=['POST'])
+def api_preview_command():
+    """编辑页「试录命令」：按表单当前值（未保存也生效）拼一条限录 10 分钟的
+    N_m3u8DL-RE 命令。复用 build_record_command，保证测试命令与真实起录完全
+    同构；输出目录就是真实缓存目录——手动试录的分片会被搬运线正常收编入库，
+    等同一次按需录制，无需预约窗口。"""
+    data = request.get_json(force=True)
+    try:
+        channel = int(data['channel'])
+        url = (data.get('url') or '').strip()
+        threads = max(1, min(16, int(data.get('threadCount') or 4)))
+    except Exception:
+        return {'ok': False, 'msg': '参数错误（频道号/线程数）'}, 400
+    if not url:
+        return {'ok': False, 'msg': 'URL 为空'}, 400
+
+    class _Stub:                       # build_record_command 只用这三个字段
+        pass
+    st = _Stub()
+    st.channel = channel
+    st.thread_count = threads
+    st.task = {'Proxy': (data.get('Proxy') or '').strip()}
+    args = build_record_command(st, url, 600)      # 试录固定 10 分钟
+    cmd = subprocess.list2cmdline(args)
+    # 同频道已有下载器在跑时提醒：两个进程写同一频道会互相干扰
+    proc, _ = find_m3u8dl_process(channel)
+    return {'ok': True, 'cmd': cmd,
+            'warn': '注意：该频道当前已有下载器在运行（录制窗口中或上次试录未结束），先停掉再试' if proc else ''}
+
+
 @app.route('/api/trim', methods=['POST'])
 def api_trim():
     """掐头：删除基准分片之前的全部分片（保留从基准片开始）。
@@ -2229,6 +2286,13 @@ def generate_m3u8(channel):
             # 不依赖任何测量值）。供给速率 1/(TD-1) 片/秒 > 消耗速率（真实片长 ≤ TD），
             # 缓冲只涨不跌。旧逻辑 elapsed//TD 每轮把不足一片的余量丢弃，供给恒略慢
             # 于消耗，缓冲单调失血 2~5 分钟耗尽卡顿——2026-12-18 Q8400 实测根因
+            # 整数位置回正：anchor_pos 是 ids 列表索引，而索引是漂移坐标——清理线
+            # 从头部 pop 删 N 片后，同一个索引值指向的内容左移了 N。若沿用旧整数部分，
+            # 播放头凭空前跳 N 片，下一次"看完即删"按新 anchor_seq 又多删 N 片，
+            # 形成正反馈（2026-12-19 实测 90 秒误删约 120 片）。因此整数位置每次
+            # 以 anchor_seq 的 id 实时查索引为准（即上面的 bisect 结果 i），浮点
+            # 只保留小数余量记账，头部删多少都自动回正
+            state.anchor_pos = i + (state.anchor_pos - int(state.anchor_pos))
             elapsed = max(0.0, now - state.anchor_stamp) if state.anchor_stamp else 0.0
             pace = max(1.0, TD - M3U8_PACE_LEAD)
             # 单次推进上限 = K 片：长间隔请求（离散 curl/偶发点开）不允许播放头

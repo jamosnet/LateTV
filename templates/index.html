@@ -201,8 +201,14 @@
                                 </div>
                             </div>
                             <div class="modal-footer py-1">
+                                <button type="button" class="btn btn-outline-info btn-sm me-auto" onclick="showTestCmd(this)">试录命令</button>
                                 <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">取消</button>
                                 <button type="submit" class="btn btn-primary btn-sm">保存（保存后自动重载录制线程）</button>
+                            </div>
+                            <div class="test-cmd-box d-none border-top px-3 py-2">
+                                <pre class="small bg-light border rounded p-2 mb-1 text-body" style="white-space:pre-wrap;word-break:break-all"></pre>
+                                <div class="text-danger small d-none warn"></div>
+                                <div class="text-muted" style="font-size:.72rem">命令已复制到剪贴板（未复制到手也可框选拷贝）。限录 10 分钟，分片写入真实缓存目录、由搬运线正常收编；试完不用清理。</div>
                             </div>
                         </form>
                     </div>
@@ -510,6 +516,46 @@
                 .catch(e => console.error('重启失败:', e));
         }
     };
+    // 编辑弹窗「试录命令」：点击才拉取命令并显示在按钮下方（极低频功能，不占默认版面）
+    async function showTestCmd(btn) {
+        const content = btn.closest('.modal-content');
+        const form = content.querySelector('form');
+        const box = content.querySelector('.test-cmd-box');
+        btn.disabled = true;
+        try {
+            const r = await fetch('/api/preview_command', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    url: form.elements['url'].value,
+                    channel: form.elements['channel'].value,
+                    Proxy: form.elements['Proxy'].value,
+                    threadCount: form.elements['threadCount'].value
+                })
+            });
+            const d = await r.json();
+            box.classList.remove('d-none');
+            const pre = box.querySelector('pre');
+            const warn = box.querySelector('.warn');
+            if (!d.ok) { pre.textContent = d.msg; warn.classList.add('d-none'); return; }
+            pre.textContent = d.cmd;
+            warn.textContent = d.warn || '';
+            warn.classList.toggle('d-none', !d.warn);
+            try {                                     // HTTP 页面无剪贴板 API，走 execCommand
+                const ta = document.createElement('textarea');
+                ta.value = d.cmd; document.body.appendChild(ta);
+                ta.select(); document.execCommand('copy');
+                document.body.removeChild(ta);
+                btn.textContent = '已复制 ✓';
+                setTimeout(() => btn.textContent = '试录命令', 2000);
+            } catch (e) { /* 复制失败时用户框选 <pre> 文本即可 */ }
+        } catch (e) {
+            box.classList.remove('d-none');
+            box.querySelector('pre').textContent = '请求失败：' + e;
+        } finally {
+            btn.disabled = false;
+        }
+    }
 </script>
 <script src="{{ url_for('static', filename='jquery-3.6.0.min.js') }}"></script>
 <script src="{{ url_for('static', filename='bootstrap.bundle.min.js') }}"></script>

@@ -35,3 +35,8 @@ screen/
 
 # 容器数据卷（宿主侧，含用户私有配置不入库）
 data/
+
+# 内部交接与临时分析文件（不公开）
+HANDOVER.md
+_tmp_*
+remote_*.py
