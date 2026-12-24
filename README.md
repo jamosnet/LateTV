@@ -92,6 +92,14 @@
 
 ![导出完成](docs/screenshots/review-export.png)
 
+**客厅实拍**——电视盒子点播 LateTV 的真实效果（第二张已对频道信息脱敏）：
+
+![电视实拍一](docs/screenshots/tv-photo-1.jpg)
+
+![电视实拍二](docs/screenshots/tv-photo-2.png)
+
+*（版权原因，借助 AI 做了真实频道脱敏处理）*
+
 ## 快速开始（Windows）
 
 ```bat
